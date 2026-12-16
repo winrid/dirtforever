@@ -14,7 +14,9 @@ minimal setup. Exits non-zero on any failure.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -39,54 +41,82 @@ def _run(exe: Path, op: str, env: dict[str, str]) -> subprocess.CompletedProcess
     )
 
 
-CI_CERT_CN = "dirtforever-ci-test"
+def _sha1(pem: bytes) -> str:
+    return hashlib.sha1(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
 
 
-def _write_test_cert(cfg: Path) -> None:
-    """Drop a throwaway self-signed cert where the app expects one so the
-    frozen `--admin-helper start` also exercises install_cert_trust()
-    (crypt32 -> LocalMachine\\Root). Windows only; needs admin, which GitHub's
-    windows runners have."""
-    from datetime import datetime, timedelta, timezone
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-
-    certs = cfg / "DirtForever" / "certs"
-    certs.mkdir(parents=True)
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CI_CERT_CN)])
-    now = datetime.now(timezone.utc)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(name).issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .sign(key, hashes.SHA256())
-    )
-    (certs / "dr2server-cert.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    (certs / "dr2server-key.pem").write_bytes(key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.TraditionalOpenSSL,
-        encryption_algorithm=serialization.NoEncryption(),
-    ))
-
-
-def _root_store_has(cn: str) -> bool:
+def _root_store() -> set[str]:
+    """SHA-1 thumbprints in LocalMachine\\Root, read with certutil so the
+    check does not depend on the crypt32 code it is checking."""
     out = subprocess.run(
         ["certutil", "-store", "Root"], capture_output=True, text=True, timeout=60,
     ).stdout
-    return cn in out
+    return {
+        line.split(":", 1)[1].replace(" ", "").strip().lower()
+        for line in out.splitlines() if "(sha1):" in line
+    }
 
 
-def _root_store_delete(cn: str) -> None:
-    subprocess.run(
-        ["certutil", "-delstore", "Root", cn], capture_output=True, text=True, timeout=60,
-    )
+def _check_windows_cert_trust(exe: Path, env: dict[str, str]) -> list[str]:
+    """Drive the cert through the real LocalMachine\\Root store. Needs admin,
+    which GitHub's windows runners have. Returns the failed expectations.
+
+    Run on a PC with DirtForever installed, this also drops that install's cert
+    from the store; its next START adds it back.
+    """
+    # The paths are read from the environment at import time.
+    os.environ.update(env)
+    root = Path(__file__).resolve().parent.parent
+    sys.path[:0] = [str(root), str(root / "tests")]
+    import dirtforever as df
+    from legacy_cert import write_legacy_cert
+
+    failures: list[str] = []
+
+    def expect(ok: bool, what: str) -> None:
+        print(f"[integration] {'ok  ' if ok else 'FAIL'} {what}")
+        if not ok:
+            failures.append(what)
+
+    others = _root_store()
+    expect(len(others) > 0, "the Root store can be read with certutil")
+
+    # An upgrade from v1.9.15: its CA is trusted and its files are on disk.
+    write_legacy_cert(df.CERT_PATH, df.KEY_PATH)
+    legacy = _sha1(df.CERT_PATH.read_bytes())
+    subprocess.run(["certutil", "-addstore", "Root", str(df.CERT_PATH)],
+                   check=True, capture_output=True, timeout=60)
+    expect(legacy in _root_store(), "legacy CA is trusted before the upgrade")
+    expect(df.cert_trusted(), "cert_trusted() sees the cert on disk")
+
+    df.generate_cert()
+    current = _sha1(df.CERT_PATH.read_bytes())
+    expect(not df.cert_trusted(), "cert_trusted() is False for the new cert before START")
+    rc = _run(exe, "start", env).returncode
+    store = _root_store()
+    expect(rc == df.ADMIN_HELPER_OK, f"start exits 0 (got {rc})")
+    expect(current in store, "start trusts the new cert")
+    expect(df.cert_trusted(), "cert_trusted() is True after START")
+    expect(legacy not in store, "start removes the legacy CA")
+    expect(others <= store, "start leaves every other root cert alone")
+
+    rc = _run(exe, "stop", env).returncode
+    expect(rc == df.ADMIN_HELPER_OK and current in _root_store(), "stop keeps the cert")
+
+    rc = _run(exe, "uninstall", env).returncode
+    store = _root_store()
+    expect(rc == df.ADMIN_HELPER_OK, f"uninstall exits 0 (got {rc})")
+    expect(current not in store, "uninstall removes the cert")
+    expect(others <= store, "uninstall leaves every other root cert alone")
+
+    # A CA on disk must not make it into the store, whoever put it there.
+    write_legacy_cert(df.CERT_PATH, df.KEY_PATH)
+    rc = _run(exe, "start", env).returncode
+    expect(rc == df.ADMIN_HELPER_CERT_FAILED, f"start reports a CA cert as failed (got {rc})")
+    expect(_sha1(df.CERT_PATH.read_bytes()) not in _root_store(), "start refuses to trust a CA")
+
+    _run(exe, "uninstall", env)
+    return failures
 
 
 def main() -> int:
@@ -110,11 +140,6 @@ def main() -> int:
         )
         cfg = tmp / "cfg"
         cfg.mkdir()
-
-        check_cert = sys.platform == "win32"
-        if check_cert:
-            _write_test_cert(cfg)
-            _root_store_delete(CI_CERT_CN)  # clean slate from any earlier run
 
         env = {
             **os.environ,
@@ -150,14 +175,6 @@ def main() -> int:
             print("FAIL: original hosts entries were clobbered", file=sys.stderr)
             return 1
 
-        if check_cert:
-            installed = _root_store_has(CI_CERT_CN)
-            _root_store_delete(CI_CERT_CN)
-            print(f"[integration] cert in LocalMachine\\Root after start: {installed}")
-            if not installed:
-                print("FAIL: install_cert_trust did not add cert to Root store", file=sys.stderr)
-                return 1
-
         print(f"[integration] stop: {exe} --admin-helper stop")
         result = _run(exe, "stop", env)
         print(f"  exit={result.returncode}")
@@ -172,6 +189,12 @@ def main() -> int:
         if "127.0.0.1 localhost" not in content:
             print("FAIL: original hosts entries lost during stop", file=sys.stderr)
             return 1
+
+        if sys.platform == "win32":
+            failures = _check_windows_cert_trust(exe, env)
+            if failures:
+                print("FAIL: " + "; ".join(failures), file=sys.stderr)
+                return 1
 
     print("OK: built binary correctly handles --admin-helper start/stop")
     return 0
