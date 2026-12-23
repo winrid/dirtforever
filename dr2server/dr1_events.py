@@ -242,7 +242,7 @@ def active_events(now: float) -> List[Dict[str, Any]]:
 #    "using_assists", "stages": {"1": time_ms, ...}}
 
 def submission_error(event: Dict[str, Any], stage_id: int, time_ms: int,
-                     vehicle_id: int, now: float) -> Optional[str]:
+                     vehicle_id: int, nationality_id: int, now: float) -> Optional[str]:
     """Why a stage time cannot be accepted, or None when it can."""
     if not event["start"] <= now <= event["end"] + SUBMIT_GRACE_SECONDS:
         return "event is not running"
@@ -250,6 +250,8 @@ def submission_error(event: Dict[str, Any], stage_id: int, time_ms: int,
         return "no such stage"
     if not 0 < time_ms <= MAX_STAGE_MS:
         return "time out of range"
+    if not 0 <= vehicle_id <= 0x7FFFFFFF or not 0 <= nationality_id <= 0x7FFF:
+        return "id out of range"    # si32 and si16 on the wire
     if event["vehicle_ids"] and vehicle_id not in event["vehicle_ids"]:
         return "vehicle not allowed in this event"
     return None
@@ -257,22 +259,26 @@ def submission_error(event: Dict[str, Any], stage_id: int, time_ms: int,
 
 def record_stage(entries: List[Dict[str, Any]], username: str, stage_id: int,
                  time_ms: int, vehicle_id: int, nationality_id: int = 0,
-                 using_wheel: bool = False, using_assists: bool = False) -> bool:
-    """Store a stage time in ``entries``.  False when there already is one.
+                 using_wheel: bool = False, using_assists: bool = False) -> Optional[str]:
+    """Store a stage time in ``entries``.  Returns why not, or None.
 
-    Events are one attempt per stage, so the first time stands.  That also
-    makes a repeated submission harmless.
+    Events are one attempt per stage, so the first time stands and a repeated
+    submission is harmless.  A stage without the ones before it is refused:
+    it could never count, as standings are totals.
     """
     entry = next((e for e in entries if e["username"] == username), None)
     if entry is None:
         entry = {"username": username, "stages": {}}
-        entries.append(entry)
+    if total_after(entry, stage_id - 1) is None:
+        return "an earlier stage is missing"
     if str(stage_id) in entry["stages"]:
-        return False
+        return None
+    if not entry["stages"]:
+        entries.append(entry)
     entry["stages"][str(stage_id)] = time_ms
     entry.update(vehicle_id=vehicle_id, nationality_id=nationality_id,
                  using_wheel=using_wheel, using_assists=using_assists)
-    return True
+    return None
 
 
 def total_after(entry: Dict[str, Any], stage_id: int) -> Optional[int]:
@@ -302,14 +308,15 @@ def stage_best(entries: List[Dict[str, Any]], stage_id: int) -> int:
 def tier_barriers(rows: List[Tuple[int, Dict[str, Any]]]) -> Tuple[int, int]:
     """Slowest times that still make the top and the middle third.
 
-    With nobody on the board both are 0, and with a single time the second
-    barrier is that time plus ten seconds, as RaceNet answered.
+    Thirds are rounded down: RaceNet used ranks 45 and 90 of 136, and 34 of
+    103.  With nobody on the board both are 0, and with a single time the
+    second barrier is that time plus ten seconds, as RaceNet answered.
     """
     n = len(rows)
     if n == 0:
         return 0, 0
-    first = rows[-(-n // 3) - 1][0]
-    second = rows[-(-2 * n // 3) - 1][0]
+    first = rows[max(1, n // 3) - 1][0]
+    second = rows[max(1, 2 * n // 3) - 1][0]
     return first, second if second > first else first + 10000
 
 
@@ -319,7 +326,12 @@ def tier_for(total_ms: int, barriers: Tuple[int, int]) -> int:
 
 
 def percentile(rank: int, count: int) -> int:
-    """"Top N%" of ``rank`` among ``count``: RaceNet truncated 112/127 to 88."""
+    """"Top N%" of ``rank`` among ``count``.
+
+    RaceNet sent 88 for 112 of 127, and 16 to a player alone on the board.
+    """
+    if count == 1:
+        return 16
     return 1 if rank <= 1 else 100 * rank // count
 
 

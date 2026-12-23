@@ -435,10 +435,13 @@ class DirtForeverClient:
         result = self._get(f"/api/game/dr1/events/{event_id}")
         return result.get("board") if result and result.get("ok") else None
 
-    def submit_dr1_stage(self, event_id: int, **result: Any) -> bool:
-        """Submit a DR1 stage time.  True when it is on record."""
-        reply = self._post("/api/game/dr1/stage-complete", {"event_id": event_id, **result})
-        return bool(reply and reply.get("ok"))
+    def submit_dr1_stage(self, event_id: int, **result: Any) -> Optional[Dict[str, Any]]:
+        """Submit a DR1 stage time.
+
+        ``{"ok": True}`` when it is on record, ``{"ok": False, "error"}`` when
+        it was refused for good, None when it is worth sending again.
+        """
+        return self._post("/api/game/dr1/stage-complete", {"event_id": event_id, **result})
 
     def set_dr1_steam_id(self, steam_id: int) -> bool:
         """Link the player's Steam ID so friends find them on leaderboards."""

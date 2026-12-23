@@ -4442,18 +4442,19 @@ def _dr1_results_path(event_id: int) -> str:
     return os.path.join(DR1_RESULTS_DIR, f'{int(event_id)}.json')
 
 
-def _dr1_board(event: dict[str, Any], steam_ids: dict[str, int]) -> dict[str, Any]:
+def _dr1_board(event: dict[str, Any]) -> dict[str, Any]:
     path = _dr1_results_path(event['id'])
-    entries = _load(path)['entries'] if os.path.exists(path) else []
+    try:
+        entries = _load(path)['entries'] if os.path.exists(path) else []
+    except ValueError:
+        # A write that was cut off.  Lose this board, not the events screen.
+        app.logger.exception('unreadable DR1 results %s', path)
+        entries = []
     return {
         'event': event,
-        'entries': [{**e, 'steam_id': steam_ids.get(e['username'], 0)} for e in entries],
+        'entries': [{**e, 'steam_id': int((get_user(e['username']) or {}).get('dr1_steam_id', 0))}
+                    for e in entries],
     }
-
-
-def _dr1_steam_ids() -> dict[str, int]:
-    return {u['username']: int(u['dr1_steam_id'])
-            for u in get_all_users() if u.get('dr1_steam_id')}
 
 
 @app.route('/api/game/dr1/events')
@@ -4461,9 +4462,8 @@ def _dr1_steam_ids() -> dict[str, int]:
 @game_auth_required
 def api_game_dr1_events() -> Response:
     """Return the running DR1 events with their results."""
-    steam_ids = _dr1_steam_ids()
     return jsonify({'ok': True, 'boards': [
-        _dr1_board(e, steam_ids) for e in dr1_events.active_events(time.time())]})
+        _dr1_board(e) for e in dr1_events.active_events(time.time())]})
 
 
 @app.route('/api/game/dr1/events/<int:event_id>')
@@ -4474,33 +4474,36 @@ def api_game_dr1_event(event_id: int) -> Response | tuple[Response, int]:
     event = dr1_events.build_event(event_id)
     if event is None or event['start'] > time.time():
         return _api_error('event not found', 404)
-    return jsonify({'ok': True, 'board': _dr1_board(event, _dr1_steam_ids())})
+    return jsonify({'ok': True, 'board': _dr1_board(event)})
 
 
 @app.route('/api/game/dr1/stage-complete', methods=['POST'])
 @csrf.exempt  # type: ignore[untyped-decorator]
 @game_auth_required
 def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
-    """Record a DR1 stage time.  The first time per stage stands."""
-    data = request.get_json(silent=True) or {}
+    """Record a DR1 stage time.  The first time per stage stands.
+
+    A refusal by the rules is a 200 with ok False: the game server sends a
+    result again after an HTTP error, and these would never pass.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error('invalid payload')
     try:
         event_id = int(data['event_id'])
         stage_id = int(data['stage_id'])
         time_ms = int(data['time_ms'])
         vehicle_id = int(data['vehicle_id'])
         nationality_id = int(data.get('nationality_id', 0))
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         return _api_error(f'invalid payload: {exc}')
-    if not 0 <= nationality_id <= 0x7FFF:    # si16 on the wire
-        return _api_error('invalid nationality_id')
-    if not 0 <= vehicle_id <= 0x7FFFFFFF:    # si32 on the wire
-        return _api_error('invalid vehicle_id')
     event = dr1_events.build_event(event_id)
     if event is None:
         return _api_error('event not found', 404)
-    error = dr1_events.submission_error(event, stage_id, time_ms, vehicle_id, time.time())
+    error = dr1_events.submission_error(event, stage_id, time_ms, vehicle_id,
+                                        nationality_id, time.time())
     if error:
-        return _api_error(error)
+        return _api_error(error, 200)
 
     path = _dr1_results_path(event_id)
     # Two players may finish at once: create the file only if it is missing,
@@ -4515,13 +4518,15 @@ def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
         finally:
             os.unlink(tmp)
     with _atomic_update(path) as results:
-        stored = dr1_events.record_stage(
+        error = dr1_events.record_stage(
             results['entries'], g.game_user, stage_id, time_ms, vehicle_id,
             nationality_id=nationality_id,
             using_wheel=bool(data.get('using_wheel', False)),
             using_assists=bool(data.get('using_assists', False)),
         )
-    return jsonify({'ok': True, 'stored': stored})
+    if error:
+        return _api_error(error, 200)
+    return jsonify({'ok': True})
 
 
 @app.route('/api/game/dr1/steam-id', methods=['POST'])
@@ -4529,8 +4534,8 @@ def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
 @game_auth_required
 def api_game_dr1_steam_id() -> Response | tuple[Response, int]:
     """Remember the player's Steam ID, used to match in-game friends lists."""
-    data = request.get_json(silent=True) or {}
-    steam_id = str(data.get('steam_id', ''))
+    data = request.get_json(silent=True)
+    steam_id = str(data.get('steam_id', '')) if isinstance(data, dict) else ''
     # 64-bit ids of individual accounts: 76561197960265728 plus 32 bits.
     if not re.fullmatch(r'7656119\d{10}', steam_id):
         return _api_error('invalid steam_id')

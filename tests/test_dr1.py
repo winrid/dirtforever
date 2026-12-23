@@ -468,6 +468,53 @@ def test_later_stages_count_the_same_however_the_game_reports_them(
     assert game.events()[1]["EventMeta"]["EventStatus"] == 0, "three stages to go"
 
 
+def _finish(game: Game, stage: Dict[str, Any], own_ms: int) -> None:
+    """The split data the game sends at the end of a stage."""
+    data = {k: Int64(0) for k in TIMING} | {"OverallTime": Int64(own_ms)}
+    game.call("PrototypeDeltaTiming.SubmitTimingData", {
+        "Data": data, "TrackId": stage["TrackModelId"], "VehicleClassId": 71,
+        "WeatherId": 1, "LightingId": 2})
+
+
+def _load_stage(game: Game, stage: Dict[str, Any]) -> None:
+    game.call("PrototypeDeltaTiming.GetDeltaTime", {
+        "TrackId": stage["TrackModelId"], "VehicleClassId": 71, "WeatherId": 1, "LightingId": 2},
+        {"Data": TIMING})
+
+
+@pytest.mark.parametrize("submitted", [900000, 400000 + 900000])
+def test_a_retirement_ignores_an_earlier_run_of_the_same_track(
+        local: Tuple[App, Game], submitted: int) -> None:
+    """A retirement sends no split data, whichever way totals are reported."""
+    _, game = local
+    weekly = game.events()[1]
+    first, second = weekly["StageData"]["Stages"][:2]
+    assert game.submit(weekly, 1, 400000)
+    _load_stage(game, second)
+    _finish(game, second, 200000)       # practice, not submitted
+    _load_stage(game, second)
+    assert game.submit(weekly, 2, submitted)
+    assert game.events()[1]["StageData"]["Stages"][1]["StageBest"] == 900000
+
+
+def test_old_split_data_does_not_change_a_finished_stage(local: Tuple[App, Game]) -> None:
+    _, game = local
+    weekly = game.events()[1]
+    second = weekly["StageData"]["Stages"][1]
+    assert game.submit(weekly, 1, 400000)
+    _finish(game, second, 200000)
+    _load_stage(game, second)
+    assert game.submit(weekly, 2, 610000)
+    assert game.events()[1]["StageData"]["Stages"][1]["StageBest"] == 610000
+
+
+def test_a_stage_without_the_one_before_is_refused(local: Tuple[App, Game]) -> None:
+    app, game = local
+    weekly = game.events()[1]
+    assert not game.submit(weekly, 2, 100000)
+    assert app.dr1._local_entries.get(weekly["EventMeta"]["EventId"], []) == []
+
+
 def test_leaderboard_pages(local: Tuple[App, Game]) -> None:
     app, game = local
     game.login()
@@ -508,6 +555,7 @@ def test_two_players_share_leaderboards_through_the_website(
     assert [(r["Presence"]["Name"], r["Rank"], r["PersonalBest"], r["TimeDiff"])
             for r in board["FriendsLB"]] == [
         (RIVAL, 1, 250000, 0), (ME, 2, 260000, 10000), (stranger[1], 3, 0, 0)]
+    assert board["FriendsLB"][2]["Presence"]["EgonetId"] == -1
     assert [(r["Presence"]["Name"], r["PersonalBest"], r["Nationality"])
             for r in board["GlobalLB"]] == [("rival", 250000, 2), ("sgt", 260000, 2)]
     assert board["GlobalLB"][1]["Presence"]["EgonetId"] == me.principal
@@ -528,8 +576,46 @@ def test_an_unreachable_website_empties_the_events_page(tmp_path: Path) -> None:
         events = game.events()
         assert [e["EventMeta"]["EventId"] for e in events] == [-1] * 6
         assert game.leaderboard(7399730)["GlobalLBCount"] == 0
-        assert not game.submit({"EventMeta": {"EventId": 7399730},
-                                "Restrictions": {"VehicleIDs": []}}, 1, 1000)
+
+
+def test_results_wait_for_the_website_to_come_back(online: Tuple[Game, Game], web_app: Any,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    game, _ = online
+    weekly = game.events()[1]
+    event_id = weekly["EventMeta"]["EventId"]
+    web = web_app._module
+    down = [True]
+
+    def outage() -> Any:
+        return ("down", 503) if down[0] else None
+
+    monkeypatch.setitem(web.app.before_request_funcs, None,
+                        [outage, *web.app.before_request_funcs.get(None, [])])
+    assert game.submit(weekly, 1, 400000)
+    assert game.submit(weekly, 2, 150000)
+    game.call("LoginService.Tick")
+    down[0] = False
+    assert game.event_data(event_id)[0]["StageData"][0]["Best"] == 0, "nothing sent yet"
+    game.call("LoginService.Tick")
+    assert [s["Best"] for s in game.event_data(event_id)[0]["StageData"]][:3] == [400000, 550000, 0]
+    assert game.submit(weekly, 3, 160000)
+    assert not game.submit(weekly, 5, 1000), "refused for good, so not kept"
+    assert game.submit(weekly, 4, 170000)
+    assert [s["Best"] for s in game.event_data(event_id)[0]["StageData"]] == [
+        400000, 550000, 710000, 880000, 0, 0]
+
+
+def test_a_cut_off_results_file_only_empties_its_own_board(
+        online: Tuple[Game, Game], web_app: Any) -> None:
+    game, _ = online
+    events = game.events()
+    assert game.submit(events[0], 1, 250000)
+    assert game.submit(events[4], 1, 260000)
+    ids = [e["EventMeta"]["EventId"] for e in events]
+    (web_app.data_dir / "dr1_results" / f"{ids[0]}.json").write_text('{"event_id": 7, "entr')
+    after = game.events()
+    assert [e["EventMeta"]["EventId"] for e in after] == ids
+    assert [e["EventMeta"]["EventStatus"] for e in after] == [0, 0, 0, 1, 3, 0]
 
 
 def test_website_rejects_bad_calls(online: Tuple[Game, Game], web_app: Any) -> None:
@@ -540,11 +626,17 @@ def test_website_rejects_bad_calls(online: Tuple[Game, Game], web_app: Any) -> N
     [daily] = [e for e in dr1_events.active_events(time.time()) if e["slot"] == 0]
     good = {"event_id": daily["id"], "stage_id": 1, "time_ms": 1000,
             "vehicle_id": daily["vehicle_ids"][0]}
-    for bad in ({"time_ms": -1}, {"stage_id": 9}, {"vehicle_id": 5}, {"time_ms": "x"},
+    url = "/api/game/dr1/stage-complete"
+    for bad in ({"time_ms": -1}, {"stage_id": 9}, {"vehicle_id": 5},
                 {"nationality_id": 99999}, {"vehicle_id": 2 ** 40}):
-        reply = client.post("/api/game/dr1/stage-complete", headers=auth, json={**good, **bad})
-        assert reply.status_code == 400, bad
-    assert client.post("/api/game/dr1/stage-complete", headers=auth, json=good).status_code == 200
+        reply = client.post(url, headers=auth, json={**good, **bad})
+        # Not an HTTP error: that would make the game server try again.
+        assert reply.status_code == 200 and reply.json["ok"] is False and reply.json["error"], bad
+    for malformed in ([], None, {**good, "time_ms": "x"}, {**good, "time_ms": float("inf")}):
+        assert client.post(url, headers=auth, json=malformed).status_code == 400, malformed
+    assert not list((web_app.data_dir / "dr1_results").glob("*"))
+    assert client.post(url, headers=auth, json=good).json == {"ok": True}
+    assert client.post("/api/game/dr1/steam-id", headers=auth, json=[1]).status_code == 400
     for bad_id in ("", "123", "76561197960265729; x"):
         assert client.post("/api/game/dr1/steam-id", headers=auth,
                            json={"steam_id": bad_id}).status_code == 400
@@ -569,7 +661,7 @@ def test_simultaneous_first_finishers_are_all_stored(online: Tuple[Game, Game], 
     for t in threads:
         t.join()
     assert codes == [200] * len(users)
-    board = web_app._module._dr1_board(weekly, {})
+    board = web_app._module._dr1_board(weekly)
     assert sorted(e["username"] for e in board["entries"]) == sorted(users)
 
 
@@ -608,12 +700,49 @@ def test_ids_that_are_not_ours() -> None:
         assert event is None or event["end"] < 0, event_id
 
 
-@pytest.mark.parametrize("rank,count,percent,credits", [
-    (147, 210, 70, 1881), (156, 171, 91, 1251)])
-def test_rewards_are_close_to_the_captured_ones(rank: int, count: int, percent: int, credits: int) -> None:
+@pytest.mark.parametrize("rank,count,percent", [
+    (147, 210, 70), (156, 171, 91), (112, 127, 88), (1, 1, 16)])
+def test_percentiles_match_captured_event_data(rank: int, count: int, percent: int) -> None:
     assert dr1_events.percentile(rank, count) == percent
+
+
+@pytest.mark.parametrize("count,first,second", [
+    (136, 45, 90), (210, 70, 140), (103, 34, 68), (177, 59, 118), (4, 1, 2), (2, 1, 1), (1, 1, 1)])
+def test_tiers_are_thirds_rounded_down(count: int, first: int, second: int) -> None:
+    """The first ranks of 136, 103 and 177 and rank 140 of 210 are captured."""
+    rows = [(rank * 20000, {}) for rank in range(1, count + 1)]
+    barriers = dr1_events.tier_barriers(rows)
+    assert barriers == (first * 20000, second * 20000 if second > first else first * 20000 + 10000)
+    tiers = [dr1_events.tier_for(total, barriers) for total, _ in rows]
+    assert tiers == [0] * first + [1] * (second - first) + [2] * (count - second)
+
+
+@pytest.mark.parametrize("rank,count,credits", [(147, 210, 1881), (156, 171, 1251)])
+def test_rewards_are_near_the_captured_ones(rank: int, count: int, credits: int) -> None:
+    """Near only: the ranks are from submitting, the credits from the final
+    board some hours later, which was not captured."""
     tiers = [[15000, 7500], [5000, 3000], [1960, 1000]]
     assert dr1_events.credit_reward(tiers, 2, rank, count) == pytest.approx(credits, abs=20)
+
+
+def test_exports_drop_telemetry_ids_of_dr1_only() -> None:
+    def capture(path: str) -> Dict[str, Any]:
+        return {"path": path, "headers": {"X-EgoNet-Function": "DataMining.DataEvent"},
+                "body_text": "raw", "body_base64": "raw", "decoded_body": {"Statistics": {"Data": {
+                    "EventName": "RACE_End", "DeviceId": "d", "UserId": "u", "TrackingId": "t"}}}}
+    clean = sanitize_capture(capture(PATH))
+    assert clean["decoded_body"]["Statistics"]["Data"] == {
+        "EventName": "RACE_End", "DeviceId": REMOVED, "UserId": REMOVED, "TrackingId": REMOVED}
+    assert clean["body_text"] == clean["body_base64"] == REMOVED
+    dr2 = capture("/RP17/1.18.0/STEAM/")
+    assert sanitize_capture(dr2) == dr2
+
+
+def test_ghosts_are_not_kept_in_captures(local: Tuple[App, Game]) -> None:
+    app, game = local
+    game.call("GhostCar.Upload", {"SlotId": Int64(1), "GhostData": b"GHST" * 25000})
+    [path] = app.capture_root.glob("*.json")
+    assert path.stat().st_size < 2000
 
 
 def test_exports_drop_steam_ids_and_friends() -> None:

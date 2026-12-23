@@ -189,6 +189,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         parsed_body = self._decode_body(raw_body)
         header_map = {key.lower(): value for key, value in self.headers.items()}
         egonet_function = header_map.get("x-egonet-function", "")
+        if egonet_function == "GhostCar.Upload" and is_dr1_path(parsed.path):
+            # ~100 KB per stage that nothing reads: record the size only.
+            raw_body = b""
+            parsed_body = {"GhostData": f"{len(self._raw_body)} bytes, not recorded"}
 
         capture_path = self.app.capture(
             {
