@@ -688,6 +688,22 @@ def test_only_a_clear_answer_settles_a_result() -> None:
         assert len(service._unsent) == waiting
 
 
+def test_sending_recovers_when_a_thread_cannot_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    weekly = dr1_events.active_events(time.time())[1]["id"]
+    website = _FakeWebsite({"ok": True}, {"ok": True})
+    service = Dr1Service(get_client=lambda: website, get_username=lambda: "sgt")  # type: ignore[arg-type,return-value]
+
+    def fail(thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail)
+        assert service.handle("AsyncChallenge.SubmitResult", {
+            "EventId": weekly, "StageId": 1, "TimeMS": 400000}).result == 1
+    assert _submit(service, weekly, 2)
+    assert website.sent == [(weekly, 1), (weekly, 2)]
+
+
 def test_one_stuck_event_does_not_block_another() -> None:
     _, weekly, monthly = [e["id"] for e in dr1_events.active_events(time.time())[:3]]
     website = _FakeWebsite(None, None, None, {"ok": True}, None)

@@ -419,8 +419,9 @@ class Dr1Service:
         """
         with self._lock:
             if self._sender is None and self._unsent:
-                self._sender = threading.Thread(target=self._send_waiting, daemon=True)
-                self._sender.start()
+                sender = threading.Thread(target=self._send_waiting, daemon=True)
+                sender.start()      # may raise, so only then remember it
+                self._sender = sender
             return self._sender
 
     def _send_waiting(self) -> None:
