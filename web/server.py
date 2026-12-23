@@ -4442,6 +4442,35 @@ def _dr1_results_path(event_id: int) -> str:
     return os.path.join(DR1_RESULTS_DIR, f'{int(event_id)}.json')
 
 
+def _dr1_prepare_results(event_id: int) -> str:
+    """The results file of an event, created if missing, started over if broken.
+
+    A write that was cut off would otherwise refuse every later result.  The
+    broken content is kept next to it.  Works under the lock on the file
+    itself, so players finishing at once cannot undo each other's results.
+    """
+    path = _dr1_results_path(event_id)
+    with open(path, 'a+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            content = f.read()
+            try:
+                json.loads(content)
+            except ValueError:
+                if content:
+                    app.logger.error('broken DR1 results %s, starting over', path)
+                    with open(f'{path}.broken-{secrets.token_hex(4)}', 'w') as kept:
+                        kept.write(content)
+                f.truncate(0)
+                json.dump({'event_id': event_id, 'entries': []}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return path
+
+
 def _dr1_board(event: dict[str, Any]) -> dict[str, Any]:
     path = _dr1_results_path(event['id'])
     try:
@@ -4505,18 +4534,7 @@ def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
     if error:
         return _api_error(error, 200)
 
-    path = _dr1_results_path(event_id)
-    # Two players may finish at once: create the file only if it is missing,
-    # then change it under the lock.
-    if not os.path.exists(path):
-        tmp = f'{path}.{secrets.token_hex(4)}.tmp'
-        _save(tmp, {'event_id': event_id, 'entries': []})
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            pass
-        finally:
-            os.unlink(tmp)
+    path = _dr1_prepare_results(event_id)
     with _atomic_update(path) as results:
         error = dr1_events.record_stage(
             results['entries'], g.game_user, stage_id, time_ms, vehicle_id,

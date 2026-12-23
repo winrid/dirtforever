@@ -597,6 +597,9 @@ def test_results_wait_for_the_website_to_come_back(online: Tuple[Game, Game], we
     down[0] = False
     assert game.event_data(event_id)[0]["StageData"][0]["Best"] == 0, "nothing sent yet"
     game.call("LoginService.Tick")
+    deadline = time.time() + 10         # the tick only starts the sending
+    while not game.event_data(event_id)[0]["StageData"][1]["Best"] and time.time() < deadline:
+        time.sleep(0.02)
     assert [s["Best"] for s in game.event_data(event_id)[0]["StageData"]][:3] == [400000, 550000, 0]
     assert game.submit(weekly, 3, 160000)
     assert not game.submit(weekly, 5, 1000), "refused for good, so not kept"
@@ -616,6 +619,97 @@ def test_a_cut_off_results_file_only_empties_its_own_board(
     after = game.events()
     assert [e["EventMeta"]["EventId"] for e in after] == ids
     assert [e["EventMeta"]["EventStatus"] for e in after] == [0, 0, 0, 1, 3, 0]
+    # The next result starts the file over and keeps the broken one.
+    assert game.submit(events[0], 1, 270000)
+    assert game.events()[0]["EventMeta"]["EventStatus"] == 3
+    [broken] = (web_app.data_dir / "dr1_results").glob("*.broken-*")
+    assert broken.read_text() == '{"event_id": 7, "entr'
+
+
+def test_a_silent_website_does_not_hold_up_the_game(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It accepts connections and never answers, so each call would take 10 s."""
+    monkeypatch.setattr("dr2server.dr1._SUBMIT_WAIT_SECONDS", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        app = App(data_root=tmp_path / "data", capture_root=tmp_path / "captures",
+                  api_url=f"http://127.0.0.1:{silent.getsockname()[1]}", api_token="df_x")
+        app.dispatcher._my_username = "sgt"
+        events = [e for e in dr1_events.active_events(time.time()) if e["slot"] in (1, 2)]
+        for port in _serve(app):
+            game = Game(port, ME, MY_STEAM_ID)
+            started = time.monotonic()
+            for event in events:
+                assert game.submit({"EventMeta": {"EventId": event["id"]},
+                                    "Restrictions": {"VehicleIDs": []}}, 1, 400000)
+            game.call("LoginService.Tick")
+            assert time.monotonic() - started < 3
+            assert [s.event_id for s in app.dr1._unsent] == [e["id"] for e in events]
+
+
+class _FakeWebsite:
+    """Stands in for DirtForeverClient with scripted replies."""
+    api_token = "df_x"
+
+    def __init__(self, *replies: Any) -> None:
+        self.replies = list(replies)
+        self.sent: List[Tuple[int, int]] = []
+
+    def get_dr1_event(self, event_id: int) -> Dict[str, Any]:
+        event = dr1_events.build_event(event_id)
+        assert event is not None
+        return {"event": event, "entries": []}
+
+    def submit_dr1_stage(self, event_id: int, **result: Any) -> Any:
+        self.sent.append((event_id, result["stage_id"]))
+        return self.replies.pop(0)
+
+
+def _send_all(service: Dr1Service) -> None:
+    sender = service._start_sending()
+    if sender is not None:
+        sender.join(10)
+
+
+def _submit(service: Dr1Service, event_id: int, stage_id: int = 1) -> bool:
+    reply = service.handle("AsyncChallenge.SubmitResult", {
+        "EventId": event_id, "StageId": stage_id, "TimeMS": 400000, "VehicleId": 396})
+    assert reply.result == 0 and reply.body is not None
+    return reply.body["EventValid"]
+
+
+def test_only_a_clear_answer_settles_a_result() -> None:
+    weekly = dr1_events.active_events(time.time())[1]["id"]
+    website = _FakeWebsite(None, {}, ["not ours"], {"ok": False}, {"ok": True})
+    service = Dr1Service(get_client=lambda: website, get_username=lambda: "sgt")  # type: ignore[arg-type,return-value]
+    assert _submit(service, weekly)
+    for waiting in (1, 1, 1, 0):
+        assert len(service._unsent) == 1
+        _send_all(service)
+        assert len(service._unsent) == waiting
+
+
+def test_one_stuck_event_does_not_block_another() -> None:
+    _, weekly, monthly = [e["id"] for e in dr1_events.active_events(time.time())[:3]]
+    website = _FakeWebsite(None, None, None, {"ok": True}, None)
+    service = Dr1Service(get_client=lambda: website, get_username=lambda: "sgt")  # type: ignore[arg-type,return-value]
+    _submit(service, weekly)
+    _submit(service, weekly, 2)
+    _submit(service, monthly)
+    _send_all(service)
+    assert website.sent == [(weekly, 1)] * 3 + [(monthly, 1), (weekly, 1)]
+    assert [(s.event_id, s.stage_id) for s in service._unsent] == [(weekly, 1), (weekly, 2)]
+
+
+def test_the_website_decides_when_an_event_is_over() -> None:
+    """A PC clock that is ahead must not refuse a result, but a result that
+    never gets an answer is dropped once the event is over."""
+    daily = dr1_events.active_events(time.time())[0]["id"]
+    website = _FakeWebsite({"ok": True}, None)
+    service = Dr1Service(get_client=lambda: website, get_username=lambda: "sgt",  # type: ignore[arg-type,return-value]
+                         clock=lambda: time.time() + 3 * 86400)
+    assert _submit(service, daily)
+    assert not _submit(service, daily)
+    assert service._unsent == []
 
 
 def test_website_rejects_bad_calls(online: Tuple[Game, Game], web_app: Any) -> None:
@@ -634,7 +728,7 @@ def test_website_rejects_bad_calls(online: Tuple[Game, Game], web_app: Any) -> N
         assert reply.status_code == 200 and reply.json["ok"] is False and reply.json["error"], bad
     for malformed in ([], None, {**good, "time_ms": "x"}, {**good, "time_ms": float("inf")}):
         assert client.post(url, headers=auth, json=malformed).status_code == 400, malformed
-    assert not list((web_app.data_dir / "dr1_results").glob("*"))
+    assert not list((web_app.data_dir / "dr1_results").glob("*.json"))
     assert client.post(url, headers=auth, json=good).json == {"ok": True}
     assert client.post("/api/game/dr1/steam-id", headers=auth, json=[1]).status_code == 400
     for bad_id in ("", "123", "76561197960265729; x"):

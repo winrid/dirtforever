@@ -14,6 +14,7 @@ leagues and its submitted times were counted.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import secrets
 import threading
@@ -35,6 +36,9 @@ _NO_EXPIRY = 2288912640
 
 # Times submitted for a retirement, whatever the clock said.
 _RETIREMENT_MS = (900000, 1800000)
+
+# How long a submission waits for the website before the game gets its answer.
+_SUBMIT_WAIT_SECONDS = 5.0
 
 _EVENT_OPEN = 0
 _EVENT_EMPTY = 1
@@ -61,13 +65,15 @@ class _Board(NamedTuple):
     entries: List[Dict[str, Any]]
 
 
-class _Submission(NamedTuple):
+@dataclasses.dataclass(eq=False)
+class _Submission:
     """A stage result as the game sent it."""
     event_id: int
     stage_id: int
     time_ms: int
     timing: Optional[Tuple[int, int]]
     details: Dict[str, Any]
+    error: Optional[str] = None     # set once it is refused for good
 
 
 def _int(params: Dict[str, Any], key: str, default: int = 0) -> int:
@@ -107,7 +113,7 @@ class Dr1Service:
         self._last_timing: Optional[Tuple[int, int]] = None
         # Results the website has not answered yet, oldest first.
         self._unsent: List[_Submission] = []
-        self._send_lock = threading.Lock()
+        self._sender: Optional[threading.Thread] = None
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dr1Response]] = {
             "LoginService.GetCurrentVersion": lambda p: Dr1Response({"Version": UInt32(_VERSION)}),
             "LoginService.Login": self._login,
@@ -236,7 +242,6 @@ class Dr1Service:
     # ------------------------------------------------------------------
 
     def _get_events(self, params: Dict[str, Any]) -> Dr1Response:
-        self._send_results()
         by_slot = {b.event["slot"]: b for b in self._active_boards()}
         return Dr1Response({
             "CurTime": Timestamp(int(self._clock())),
@@ -392,64 +397,89 @@ class Dr1Service:
                 "using_assists": bool(params.get("UsingAssists", False)),
             })
         self._last_timing = None
-        # A result that is waiting for the website counts as valid.
-        return Dr1Response({"EventValid": submission not in self._send_results(submission)})
+        with self._lock:
+            self._unsent.append(submission)
+        sender = self._start_sending()
+        if sender is not None:
+            sender.join(_SUBMIT_WAIT_SECONDS)
+        # A result that is still waiting for the website counts as valid.
+        return Dr1Response({"EventValid": submission.error is None})
 
     def _tick(self, params: Dict[str, Any]) -> Dr1Response:
         """The game calls this every 30 seconds."""
-        self._send_results()
+        self._start_sending()
         return Dr1Response()
 
-    def _send_results(self, new: Optional[_Submission] = None) -> List[_Submission]:
-        """Store ``new`` and everything still waiting; returns the refused.
+    def _start_sending(self) -> Optional[threading.Thread]:
+        """Send waiting results in the background; None when there are none.
 
         The game reports a stage once.  If the website cannot be reached then,
         the result waits here, because without it no later stage would count.
+        In the background, so a slow website does not hold up the game.
         """
-        with self._send_lock:
-            if new is not None:
-                self._unsent.append(new)
-            refused: List[_Submission] = []
-            waiting: List[_Submission] = []
-            for s in self._unsent:
-                if any(w.event_id == s.event_id for w in waiting):
-                    waiting.append(s)       # keep the stages in order
-                    continue
-                error, answered = self._store(s)
-                if not answered:
-                    waiting.append(s)
-                elif error:
-                    refused.append(s)
-                print(f"[DR1] event {s.event_id} stage {s.stage_id}: "
-                      + ("saved" if answered and not error else
-                         f"NOT SAVED, {error}" if answered else "website unreachable, will retry"))
-            self._unsent = waiting
-            return refused
+        with self._lock:
+            if self._sender is None and self._unsent:
+                self._sender = threading.Thread(target=self._send_waiting, daemon=True)
+                self._sender.start()
+            return self._sender
 
-    def _store(self, s: _Submission) -> Tuple[Optional[str], bool]:
-        """(error, answered); not answered means worth another try."""
-        event = dr1_events.build_event(s.event_id) if s.event_id > 0 else None
-        now = self._clock()
-        if event is None or now > event["end"] + dr1_events.SUBMIT_GRACE_SECONDS:
-            return "event is not running", True
-        board = self._board(s.event_id)
+    def _send_waiting(self) -> None:
+        """Store results until none are left or one gets no answer."""
+        while True:
+            with self._lock:
+                if not self._unsent:
+                    self._sender = None
+                    return
+                s = self._unsent[0]
+            try:
+                answered, error = self._store(s)
+            except Exception as exc:
+                print(f"[DR1] storing a result failed: {exc!r}")
+                answered, error = False, None
+            if not answered and self._is_over(s.event_id):
+                answered, error = True, "event is not running"
+            print(f"[DR1] event {s.event_id} stage {s.stage_id}: "
+                  + ("no answer from the website, will retry" if not answered else
+                     f"NOT SAVED, {error}" if error else "saved"))
+            with self._lock:
+                if answered:
+                    s.error = error
+                    self._unsent.pop(0)
+                    continue
+                # Let another event go first next time, stages kept in order.
+                self._unsent.sort(key=lambda u: u.event_id == s.event_id)
+                self._sender = None
+                return
+
+    def _is_over(self, event_id: int) -> bool:
+        event = dr1_events.build_event(event_id) if event_id > 0 else None
+        return event is None or self._clock() > event["end"] + dr1_events.SUBMIT_GRACE_SECONDS
+
+    def _store(self, s: _Submission) -> Tuple[bool, Optional[str]]:
+        """(answered, error); not answered means worth another try."""
         client = self._client()
+        board = self._board(s.event_id)
         if board is None:
-            return "no such event", client is None
+            return client is None, "no such event"
         time_ms = self._stage_time(board, s)
         if client is not None:
+            # The website's clock and calendar decide, not this PC's.
             reply = client.submit_dr1_stage(s.event_id, stage_id=s.stage_id, time_ms=time_ms,
                                             **s.details)
-            return (None, False) if reply is None else (reply.get("error"), True)
+            if reply is not None and reply.get("ok") is True:
+                return True, None
+            if reply is not None and reply.get("ok") is False and reply.get("error"):
+                return True, str(reply["error"])
+            return False, None
         error = dr1_events.submission_error(
             board.event, s.stage_id, time_ms, s.details["vehicle_id"],
-            s.details["nationality_id"], now)
+            s.details["nationality_id"], self._clock())
         if error is None:
             with self._lock:
                 error = dr1_events.record_stage(
                     self._local_entries.setdefault(s.event_id, []), self._me(),
                     s.stage_id, time_ms, **s.details)
-        return error, True
+        return True, error
 
     def _stage_time(self, board: _Board, s: _Submission) -> int:
         """The time of the stage alone, from a submitted ``TimeMS``.
@@ -531,11 +561,13 @@ class Dr1Service:
     def _get_delta_time(self, params: Dict[str, Any]) -> Dr1Response:
         """Splits to compare against: the player's best this session.
 
-        Asked while a stage loads, so timing data from before is not about
-        the run that follows.
+        Asked while a stage loads, so older timing data for its track is not
+        about the run that follows.
         """
-        self._last_timing = None
-        return Dr1Response({"Data": _timing(self._best_timing.get(self._timing_key(params), {}))})
+        key = self._timing_key(params)
+        if self._last_timing is not None and self._last_timing[0] == key[0]:
+            self._last_timing = None
+        return Dr1Response({"Data": _timing(self._best_timing.get(key, {}))})
 
 
 # ---------------------------------------------------------------------------
