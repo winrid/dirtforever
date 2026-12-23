@@ -41,6 +41,24 @@ Or run from source: `git clone https://github.com/winrid/dirtforever && cd dirtf
 - Multiplayer / Time Trial ghosts
 - In-game currency / store (uses placeholder data)
 
+### DiRT Rally (2015)
+
+The same program also serves the first DiRT Rally, whose RaceNet closed in November 2025. Set it up as above and launch DiRT Rally instead; both games work without switching anything.
+
+- RaceNet Events: two dailies, two weeklies and a monthly, with credit rewards
+- Leaderboards shared through your dirtforever.net account, including the friends list. For that your Steam ID is stored with your account and shown to other players' games, as RaceNet did
+- Without a game token, events still work but results last only until you close DirtForever
+
+Not available: leagues (they were run from Codemasters' website), delta and wager events, and a page for these events on dirtforever.net.
+
+Support was built from recorded RaceNet traffic and has not been confirmed in the game yet. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
+
+On Linux, the native version should need nothing more, as it was seen not to verify certificates. If you force Proton, trust the certificate in its prefix yourself:
+
+```sh
+protontricks-launch --appid 310560 certutil -addstore Root ~/.config/dirtforever/certs/dr2server-cert.pem
+```
+
 ### Uninstalling
 
 **Windows:**
@@ -70,6 +88,8 @@ rm -rf ~/.config/dirtforever
 | `server.py` | Entry point |
 | `dr2server/httpd.py` | HTTPS server, request capture, EgoNet RPC dispatch, upstream proxy |
 | `dr2server/dispatcher.py` | RPC method handlers |
+| `dr2server/dr1.py` | DiRT Rally (2015) method handlers, picked by the `/RP11/` request path |
+| `dr2server/dr1_events.py` | DiRT Rally (2015) event calendar and ranking rules, shared with `web/` |
 | `dr2server/egonet.py` | Binary stream codec (EgoNet wire format) |
 | `dr2server/models.py` | Typed data structures for correct binary encoding |
 | `dr2server/game_data.py` | IntEnum IDs for locations, tracks, vehicles |

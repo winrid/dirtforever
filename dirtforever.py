@@ -1515,7 +1515,7 @@ def run_gui():
         if running:
             status_dot.configure(fg=GREEN)
             status_label.configure(text="Running")
-            status_detail.configure(text=detail or "Launch DR2 to play")
+            status_detail.configure(text=detail or "Launch DiRT Rally or DR2 to play")
             start_btn.configure(state="disabled", bg=BG_ELEVATED)
             stop_btn.configure(state="normal", bg=RED, fg=TEXT)
         else:
@@ -1554,8 +1554,8 @@ def run_gui():
             if api_token:
                 sys.argv += ["--api-token", api_token]
 
-            from dr2server.httpd import build_arg_parser, App, ProxyAll, create_server
-            import ssl
+            from dr2server.httpd import (
+                build_arg_parser, App, ProxyAll, create_server, create_ssl_context)
             import time
 
             args = build_arg_parser().parse_args()
@@ -1604,8 +1604,7 @@ def run_gui():
             servers.append(http_server)
 
             if args.ssl_cert and args.ssl_key:
-                ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ssl_context.load_cert_chain(certfile=args.ssl_cert, keyfile=args.ssl_key)
+                ssl_context = create_ssl_context(args.ssl_cert, args.ssl_key)
                 https_server = create_server(args.host, args.https_port, app, ssl_context=ssl_context)
                 servers.append(https_server)
 

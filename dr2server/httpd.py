@@ -7,6 +7,7 @@ import json
 import secrets
 import ssl
 import time
+import warnings
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +18,11 @@ from urllib.parse import parse_qs, urlparse
 from .account_store import AccountStore
 from .api_client import DirtForeverClient
 from .dispatcher import RpcDispatcher
+from .dr1 import Dr1Service, is_dr1_path
 from .egonet import decode_stream, encode_stream
+
+# DiRT Rally (2015) uploads ghosts of ~100 KB; nothing comes near this.
+MAX_CHUNKED_BODY = 16 * 1024 * 1024
 
 
 HTML_HOME = """<!doctype html>
@@ -102,6 +107,10 @@ class App:
             api_client = DirtForeverClient(base_url=api_url, api_token=api_token)
             print(f"[API] Connected to dirtforever API at {api_url}")
         self.dispatcher = RpcDispatcher(self.account_store, api_client=api_client)
+        self.dr1 = Dr1Service(
+            get_client=lambda: self.dispatcher.api_client,
+            get_username=lambda: self.dispatcher._resolve_my_username(),
+        )
         self.capture_root = capture_root
         self.capture_root.mkdir(parents=True, exist_ok=True)
         self.upstream_ip = upstream_ip
@@ -112,8 +121,8 @@ class App:
 
     @staticmethod
     def _json_default(obj: Any) -> Any:
-        from .egonet import Timestamp, UInt32, UInt16, UInt8, Int64
-        if isinstance(obj, (Timestamp, UInt32, UInt16, UInt8, Int64)):
+        from .egonet import Timestamp, UInt64, UInt32, UInt16, UInt8, Int64, Int16
+        if isinstance(obj, (Timestamp, UInt64, UInt32, UInt16, UInt8, Int64, Int16)):
             return obj.value
         if isinstance(obj, bytes):
             return {"blob_base64": base64.b64encode(obj).decode("ascii"), "size": len(obj)}
@@ -165,8 +174,16 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        content_length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(content_length) if content_length else b""
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            # DiRT Rally (2015) sends every body this way, one value per chunk.
+            try:
+                raw_body = self._read_chunked_body()
+            except ValueError as exc:
+                self.send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+        else:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length) if content_length else b""
         # Store raw body so the proxy handler can access it without re-reading
         self._raw_body = raw_body
         parsed_body = self._decode_body(raw_body)
@@ -185,6 +202,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             }
         )
 
+        if egonet_function and is_dr1_path(parsed.path):
+            return self._handle_dr1_rpc(egonet_function, parsed_body, capture_path)
         if egonet_function:
             return self._handle_egonet_rpc(egonet_function, parsed_body, capture_path)
 
@@ -264,6 +283,41 @@ class RequestHandler(BaseHTTPRequestHandler):
         result = self.app.dispatcher.dispatch(method, params)
         result["capture_file"] = str(capture_path)
         self._send_json(result)
+
+    def _read_chunked_body(self) -> bytes:
+        body = bytearray()
+        while True:
+            size_line = self.rfile.readline(1024)
+            try:
+                size = int(size_line.split(b";", 1)[0], 16)
+            except ValueError:
+                raise ValueError("malformed chunked body") from None
+            if size < 0 or len(body) + size > MAX_CHUNKED_BODY:
+                raise ValueError("chunked body too large")
+            if size == 0:
+                break
+            chunk = self.rfile.read(size)
+            if len(chunk) != size or self.rfile.readline(1024).strip():
+                raise ValueError("malformed chunked body")
+            body += chunk
+        # Trailers, up to the blank line that ends the message.
+        while self.rfile.readline(1024).strip():
+            pass
+        return bytes(body)
+
+    def _handle_dr1_rpc(self, method: str, payload: Dict[str, Any], capture_path: Path) -> None:
+        """DiRT Rally (2015).  Always answered here, also in proxy mode: its
+        RaceNet closed in November 2025."""
+        print(f"[RPC] DR1 {method}")
+        response = self.app.dr1.handle(method, payload)
+        headers = {"X-EgoNet-Result": str(response.result), **response.headers}
+        body = b"" if response.body is None else encode_stream(response.body)
+        self._send_bytes(
+            body,
+            content_type="text/html" if body else None,
+            extra_headers=headers,
+        )
+        self.app.capture_response(capture_path, {"headers": headers, "body": response.body})
 
     def _handle_egonet_rpc(self, method: str, payload: Dict[str, Any], capture_path: Path) -> None:
         is_proxied = self.app.upstream_ip and method in self.app.proxy_methods
@@ -518,12 +572,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         self,
         payload: bytes,
         *,
-        content_type: str,
+        content_type: Optional[str],
         status: HTTPStatus = HTTPStatus.OK,
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         if extra_headers:
             for key, value in extra_headers.items():
@@ -562,6 +617,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "overrides every answer about a begun championship carries, "
                              "e.g. \"State=4, AttemptsLeft=0\".")
     return parser
+
+
+def create_ssl_context(certfile: str, keyfile: str) -> ssl.SSLContext:
+    """TLS context for the game-facing listener.
+
+    Accepts TLS 1.0 and SHA-1 suites besides the defaults: DiRT Rally is from
+    2015 and what it offers is not captured anywhere, while other EgoNet
+    games of that time are known to need TLS 1.0.  The defaults stay first in
+    the list and the server's order decides, so DiRT Rally 2.0 negotiates
+    exactly what it did before.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    defaults = [c["name"] for c in ctx.get_ciphers() if c["protocol"] != "TLSv1.3"]
+    legacy = ["ECDHE-RSA-AES256-SHA", "ECDHE-RSA-AES128-SHA", "AES256-SHA", "AES128-SHA"]
+    try:
+        ctx.set_ciphers(":".join(defaults + legacy) + ":@SECLEVEL=0")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1
+    except (ssl.SSLError, ValueError) as exc:
+        print(f"[TLS] old TLS versions unavailable: {exc}")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    return ctx
 
 
 def create_server(host: str, port: int, app: App, ssl_context: Optional[ssl.SSLContext] = None) -> ThreadingHTTPServer:
@@ -604,8 +683,7 @@ def main() -> int:
     servers.append((f"http://{args.host}:{args.port}", http_server))
 
     if args.ssl_cert and args.ssl_key:
-        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ssl_context.load_cert_chain(certfile=args.ssl_cert, keyfile=args.ssl_key)
+        ssl_context = create_ssl_context(args.ssl_cert, args.ssl_key)
         https_server = create_server(args.host, args.https_port, app, ssl_context=ssl_context)
         servers.append((f"https://{args.host}:{args.https_port}", https_server))
 

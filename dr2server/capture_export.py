@@ -31,8 +31,10 @@ REMOVED = "<removed: private>"
 # Login.Login carries the Steam auth ticket; RaceNet.* carries the account
 # sign-in.  Their request and response bodies are dropped entirely.  Note
 # the trailing dot: RaceNetCareerLadder.* and RaceNetChallenges.* are the
-# game data we want.
-_PRIVATE_METHOD_PREFIXES = ("Login.", "RaceNet.")
+# game data we want.  The last two are DiRT Rally (2015): its login, and its
+# leaderboard call, which lists the Steam IDs and names of the player's friends.
+_PRIVATE_METHOD_PREFIXES = ("Login.", "RaceNet.", "LoginService.",
+                            "AsyncChallenge.GetLeaderboard")
 _SESSION_HEADER = "x-egonet-sessionid"
 _FUNCTION_HEADER = "x-egonet-function"
 

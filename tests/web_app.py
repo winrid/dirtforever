@@ -78,12 +78,12 @@ class WebApp:
             self._thread.join(timeout=5)
 
     def _make_subdirs(self) -> None:
-        for sub in ("users", "clubs", "events", "results", "time_trials"):
+        for sub in ("users", "clubs", "events", "results", "time_trials", "dr1_results"):
             (self.data_dir / sub).mkdir(parents=True, exist_ok=True)
 
     def reset(self) -> None:
         """Wipe all per-test state from data/. Leaves directory structure intact."""
-        for sub in ("users", "clubs", "events", "results", "time_trials"):
+        for sub in ("users", "clubs", "events", "results", "time_trials", "dr1_results"):
             d = self.data_dir / sub
             if not d.exists():
                 continue

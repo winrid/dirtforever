@@ -188,6 +188,8 @@ def build() -> None:
         "dr2server",
         "dr2server.httpd",
         "dr2server.dispatcher",
+        "dr2server.dr1",
+        "dr2server.dr1_events",
         "dr2server.egonet",
         "dr2server.models",
         "dr2server.game_data",

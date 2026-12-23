@@ -40,6 +40,21 @@ class Int64:
         self.value = value
 
 
+class Int16:
+    """Wrapper to encode a value as si16.  Encode only: the decoder keeps
+    returning a plain int for si16, which DR2 handlers rely on."""
+    __slots__ = ("value",)
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
+class UInt64:
+    """Wrapper to encode a value as ui64.  Encode only, like Int16."""
+    __slots__ = ("value",)
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
 def decode_stream(payload: bytes) -> Dict[str, Any]:
     if len(payload) < 8 or payload[:4] != b"vdic":
         return {"raw_base64": base64.b64encode(payload).decode("ascii")}
@@ -184,6 +199,10 @@ def _encode_value(value: Any) -> bytes:
         return b"ui32" + struct.pack("<I", value.value)
     if isinstance(value, Int64):
         return b"si64" + struct.pack("<q", value.value)
+    if isinstance(value, Int16):
+        return b"si16" + struct.pack("<h", value.value)
+    if isinstance(value, UInt64):
+        return b"ui64" + struct.pack("<Q", value.value)
     if isinstance(value, bool):
         return b"bool" + (b"\x01" if value else b"\x00")
     if isinstance(value, float):
