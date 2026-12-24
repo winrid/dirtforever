@@ -32,6 +32,7 @@ from flask import (
     Flask, render_template, request, redirect,
     url_for, session, flash, abort, jsonify,
 )
+from markupsafe import Markup
 from werkzeug.wrappers import Response
 from flask_wtf.csrf import CSRFProtect
 
@@ -722,6 +723,152 @@ def delete_event(eid: str) -> None:
             os.remove(p)
 
 
+# ── Account deletion ─────────────────────────────────────
+
+# Results keep a deleted driver's rows under a random stand-in username: rows
+# are keyed by username, so two deleted drivers must not share one.
+DELETED_USER_PREFIX = 'deleted-user-'
+DELETED_USER_NAME = 'Deleted User'
+
+
+def is_deleted_user(username: str) -> bool:
+    return username.startswith(DELETED_USER_PREFIX)
+
+
+def _game_driver_names(entries: list[dict[str, Any]]) -> list[str]:
+    """Names for an in-game board, in order.
+
+    The game client derives a driver's id from the name, so further deleted
+    drivers on the same board are numbered to keep their ids apart.
+    """
+    names: list[str] = []
+    seen = 0
+    for e in entries:
+        name = e['username']
+        if is_deleted_user(name):
+            seen += 1
+            name = DELETED_USER_NAME if seen == 1 else f'{DELETED_USER_NAME} {seen}'
+        names.append(name)
+    return names
+
+
+def _without(rows: list[dict[str, Any]] | None, username: str,
+             key: str = 'username') -> list[dict[str, Any]]:
+    return [r for r in (rows or []) if r.get(key) != username]
+
+
+def _club_heir(club: dict[str, Any]) -> str | None:
+    """The admin who takes over a club when its owner deletes their account."""
+    owner = club.get('created_by')
+    return next((a for a in club.get('admins') or [] if a != owner and get_user(a)), None)
+
+
+def owned_club_plan(username: str) -> dict[str, list[dict[str, Any]]]:
+    """What deleting this account does to each club it owns.
+
+    transfer: goes to the first admin. blocked: has other members but no
+    admin, so the owner has to promote one first. delete: nobody else is in it.
+    """
+    plan: dict[str, list[dict[str, Any]]] = {'transfer': [], 'blocked': [], 'delete': []}
+    for club in get_all_clubs():
+        if not user_is_owner(club, username):
+            continue
+        heir = _club_heir(club)
+        if heir:
+            plan['transfer'].append({'club': club, 'heir': heir})
+        elif any(m != username for m in club.get('members') or []):
+            plan['blocked'].append({'club': club})
+        else:
+            plan['delete'].append({'club': club})
+    return plan
+
+
+def delete_club(club_id: str) -> None:
+    """Remove a club and its drafts. Championships anyone has driven are kept."""
+    for event in get_all_events():
+        if event.get('club_id') == club_id and not get_results(event['id']).get('entries'):
+            delete_event(event['id'])
+    for draft in _list_json(CHAMP_DRAFTS_DIR):
+        if draft.get('club_id') == club_id:
+            delete_draft(draft['id'])
+    for user in get_all_users():
+        notifs = user.get('notifications') or []
+        if club_id in (user.get('clubs') or []) or any(n.get('club_id') == club_id for n in notifs):
+            with _atomic_update(_user_path(user['username'])) as u:
+                u['clubs'] = [c for c in u.get('clubs') or [] if c != club_id]
+                u['notifications'] = _without(u.get('notifications'), club_id, 'club_id')
+    path = _club_path(club_id)
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _scrub_user_from_club(club: dict[str, Any], username: str) -> None:
+    if user_is_owner(club, username):
+        club['created_by'] = _club_heir(club)
+        club['admins'] = [a for a in club['admins'] if a != club['created_by']]
+    for key in ('members', 'admins'):
+        club[key] = [m for m in club.get(key) or [] if m != username]
+    for key in ('pending_requests', 'invites'):
+        club[key] = _without(club.get(key), username)
+    for invite in club['invites']:
+        if invite.get('invited_by') == username:
+            invite['invited_by'] = ''
+    club['invite_links'] = _without(club.get('invite_links'), username, 'created_by')
+    _clear_cooldown(club, username)
+
+
+def delete_account(username: str) -> None:
+    """Erase a user everywhere. Callers check owned_club_plan() for blockers.
+
+    Results and time trials stay, under a stand-in name, so nobody else's
+    position or points change.
+
+    The game token goes first, so the game cannot post new results meanwhile.
+    The user file goes last, so a run that dies part-way can be repeated; it
+    remembers the stand-in name for that.
+    """
+    with _atomic_update(_user_path(username)) as user:
+        user.pop('game_token', None)
+        stand_in = user.setdefault('deleted_as', DELETED_USER_PREFIX + secrets.token_hex(6))
+
+    def rename(rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            if row.get('username') == username:
+                row['username'] = stand_in
+
+    for item in owned_club_plan(username)['delete']:
+        delete_club(item['club']['id'])
+    for club in get_all_clubs():
+        if f'"{username}"' in json.dumps(club):
+            with _atomic_update(_club_path(club['id'])) as c:
+                _scrub_user_from_club(c, username)
+
+    for event in get_all_events():
+        res = get_results(event['id'])
+        if (username in (res.get('in_progress') or {})
+                or any(e.get('username') == username for e in res.get('entries') or [])):
+            with _atomic_update(os.path.join(RESULTS_DIR, f"{event['id']}.json")) as r:
+                rename(r.get('entries') or [])
+                (r.get('in_progress') or {}).pop(username, None)
+
+    for *_ids, stem in _tt_board_files():
+        if any(e.get('username') == username for e in _load_tt(stem)):
+            with _atomic_update(_tt_path(stem)) as board:
+                rename(board)
+
+    # Drafts belong to the club, so they stay for its other admins.
+    for draft in _list_json(CHAMP_DRAFTS_DIR):
+        if draft.get('owner') == username:
+            save_draft({**draft, 'owner': ''})
+
+    for other in get_all_users():
+        if any(n.get('from_username') == username for n in other.get('notifications') or []):
+            with _atomic_update(_user_path(other['username'])) as u:
+                u['notifications'] = _without(u.get('notifications'), username, 'from_username')
+
+    os.remove(_user_path(username))
+
+
 # ── Auth decorator ───────────────────────────────────────
 
 def login_required(f: Callable[..., Any]) -> Callable[..., Any]:
@@ -749,10 +896,26 @@ def verified_required(f: Callable[..., Any]) -> Callable[..., Any]:
 def current_user() -> dict[str, Any] | None:
     if 'username' in session:
         user = get_user(session['username'])
+        # A deleted username can be registered again. The stamp keeps a session
+        # left over from the old account from opening the new one.
+        if user:
+            created = user.get('created_at')
+            if session.setdefault('account_created', created) != created:
+                user = None
         if not user:
-            session.pop('username', None)
+            sign_out()
         return user
     return None
+
+
+def sign_in(user: dict[str, Any]) -> None:
+    session['username'] = user['username']
+    session['account_created'] = user.get('created_at')
+
+
+def sign_out() -> None:
+    session.pop('username', None)
+    session.pop('account_created', None)
 
 
 # ── Context & filters ────────────────────────────────────
@@ -878,6 +1041,14 @@ def user_flag_filter(username: str) -> str:
     if not user:
         return ''
     return COUNTRIES.get(user.get('country', ''), '')
+
+
+@app.template_filter('driver_link')
+def driver_link_filter(username: str, css_class: str = '') -> Markup:
+    """A driver's name on a results page, linked unless the account is gone."""
+    if is_deleted_user(username):
+        return Markup('<span class="text-muted">{}</span>').format(DELETED_USER_NAME)
+    return Markup('<a href="/profile/{0}" class="{1}">{0}</a>').format(username, css_class)
 
 
 # ── Seed data ────────────────────────────────────────────
@@ -1771,7 +1942,7 @@ def login_post() -> Response:
     if not user or not check_password(password, user):
         flash('Invalid username or password.', 'error')
         return redirect(url_for('login'))
-    session['username'] = user['username']
+    sign_in(user)
     flash(f'Welcome back, {user["display_name"]}!', 'success')
     return redirect(url_for('dashboard'))
 
@@ -1809,7 +1980,7 @@ def register_post() -> Response:
     if len(password) < 6:
         flash('Password must be at least 6 characters.', 'error')
         return redirect(url_for('register'))
-    if get_user(username):
+    if get_user(username) or is_deleted_user(username.lower()):
         flash('Username already taken.', 'error')
         return redirect(url_for('register'))
     if country and country not in COUNTRIES:
@@ -1818,7 +1989,7 @@ def register_post() -> Response:
 
     user = create_user(username, email, password, country=country)
     send_verification_email(user)
-    session['username'] = username
+    sign_in(user)
     flash('Account created! Check your email to verify your address.', 'success')
     return redirect(url_for('verify_prompt'))
 
@@ -1857,7 +2028,7 @@ def verify_email(token: str) -> Response:
             u['email_verified'] = True
             u['verify_token'] = None
             save_user(u)
-            session['username'] = u['username']
+            sign_in(u)
             flash('Email verified! Welcome to DirtForever.', 'success')
             return redirect(url_for('dashboard'))
     flash('Invalid or expired verification link.', 'error')
@@ -1944,14 +2115,14 @@ def reset_password_post(token: str) -> Response:
     user['reset_token_expires'] = None
     save_user(user)
 
-    session['username'] = user['username']
+    sign_in(user)
     flash('Password updated.', 'success')
     return redirect(url_for('dashboard'))
 
 
 @app.route('/logout', methods=['POST'])
 def logout() -> Response:
-    session.pop('username', None)
+    sign_out()
     flash('Signed out.', 'info')
     return redirect(url_for('home'))
 
@@ -3841,6 +4012,32 @@ def account_post() -> Response:
     return redirect(url_for('account'))
 
 
+@app.route('/account/delete', methods=['GET'])
+@login_required
+def account_delete_confirm() -> str:
+    user = current_user()
+    assert user is not None
+    return render_template('account_delete.html', user=user,
+                           plan=owned_club_plan(user['username']))
+
+
+@app.route('/account/delete', methods=['POST'])
+@login_required
+def account_delete() -> Response:
+    user = current_user()
+    assert user is not None
+    if not check_password(request.form.get('password', ''), user):
+        flash('Wrong password. Your account was not deleted.', 'error')
+        return redirect(url_for('account_delete_confirm'))
+    if owned_club_plan(user['username'])['blocked']:
+        flash('Your account was not deleted. Some of your clubs need an admin first.', 'error')
+        return redirect(url_for('account_delete_confirm'))
+    delete_account(user['username'])
+    sign_out()
+    flash('Your account has been deleted.', 'success')
+    return redirect(url_for('home'))
+
+
 @app.route('/install')
 def install() -> str:
     return render_template('install.html')
@@ -4359,11 +4556,12 @@ def api_game_leaderboard(event_id: str) -> Response | tuple[Response, int]:
         # stored in raw total_time_ms order, so never trust the stored order.
         entries = sorted(entries, key=_overall_rank_key(event))
     points = _championship_points(event, entries) if event else {}
+    names = _game_driver_names(entries)
     out = []
     for i, e in enumerate(entries):
         out.append({
             'rank': i + 1,
-            'username': e['username'],
+            'username': names[i],
             'car': e.get('car', ''),
             'vehicle_id': e.get('vehicle_id'),
             'total_time_ms': e['total_time_ms'],
@@ -4616,11 +4814,12 @@ def api_game_time_trial_leaderboard() -> Response | tuple[Response, int]:
 
     entries = _load_tt_merged(vclass, track, conditions)
 
+    names = _game_driver_names(entries)
     out = []
     for i, e in enumerate(entries):
         out.append({
             'rank': i + 1,
-            'username': e['username'],
+            'username': names[i],
             'stage_time_ms': e['stage_time_ms'],
             'vehicle_id': e['vehicle_id'],
             'livery_id': e.get('livery_id', 0),

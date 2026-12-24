@@ -91,7 +91,7 @@
                         <td class="lb-driver">
                             <span class="lb-driver-inner">
                                 <span class="lb-flag">{{ entry.username | user_flag }}</span>
-                                <a href="/profile/{{ entry.username }}">{{ entry.username }}</a>
+                                {{ entry.username | driver_link }}
                             </span>
                         </td>
                         <td class="lb-car text-muted">{{ entry.car }}</td>
@@ -209,7 +209,7 @@
                         <td class="lb-driver">
                             <span class="lb-driver-inner">
                                 <span class="lb-flag">{{ e.username | user_flag }}</span>
-                                <a href="/profile/{{ e.username }}">{{ e.username }}</a>
+                                {{ e.username | driver_link }}
                             </span>
                         </td>
                         <td class="lb-car text-muted">{{ e.vehicle_name }}</td>

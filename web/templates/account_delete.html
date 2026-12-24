@@ -1,0 +1,57 @@
+{% extends 'base.html' %}
+{% block title %}Delete account - DirtForever{% endblock %}
+
+{% block content %}
+<section class="page-header">
+    <div class="container">
+        <p class="page-breadcrumb"><a href="/account">Account</a> <span class="accent">/</span></p>
+        <h1 class="page-title">Delete Account</h1>
+        <p class="page-subtitle text-muted">This cannot be undone.</p>
+    </div>
+</section>
+
+<section class="container">
+    <div class="card reveal">
+        <div class="card-header">
+            <h2 class="card-title"><span class="accent">//</span> {{ user.username }}</h2>
+        </div>
+        <div class="card-body">
+            <p class="delete-warning">
+                This deletes your profile, game token, garage, career and club memberships.
+                Your championship results and time trials stay on the leaderboards, but
+                under the name "Deleted User".
+            </p>
+
+            {% for item in plan.transfer %}
+            <p class="delete-warning"><strong>{{ item.club.name }}</strong> will be handed over to its admin {{ item.heir }}.</p>
+            {% endfor %}
+            {% for item in plan.delete %}
+            <p class="delete-warning"><strong>{{ item.club.name }}</strong> has no other members, so it is deleted. Championships with results are kept.</p>
+            {% endfor %}
+
+            {% if plan.blocked %}
+            {% for item in plan.blocked %}
+            <p class="delete-warning">
+                <strong>{{ item.club.name }}</strong> has other members but no admin to take over.
+                <a href="/clubs/{{ item.club.id }}">Promote a member to admin</a>, then come back here.
+            </p>
+            {% endfor %}
+            <a href="/account" class="btn btn-ghost">Back</a>
+            {% else %}
+            <form method="post" action="/account/delete" class="auth-form" style="max-width: 360px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="form-group">
+                    <label for="password" class="form-label">Confirm your password</label>
+                    <input type="password" id="password" name="password" class="form-input"
+                           autocomplete="current-password" required>
+                </div>
+                <div class="create-event-actions">
+                    <button type="submit" class="btn btn-danger">Delete My Account</button>
+                    <a href="/account" class="btn btn-ghost">Cancel</a>
+                </div>
+            </form>
+            {% endif %}
+        </div>
+    </div>
+</section>
+{% endblock %}
