@@ -222,6 +222,7 @@
 127.0.0.1    aurora.codemasters.local
 # END DIRTFOREVER</code></pre>
             <p style="margin-top:.75rem;"><strong>3. Run DirtForever with Easy Setup off.</strong> Open the app, uncheck <em>Easy Setup Mode (Requires Admin)</em>, and click <strong>START</strong>. It will skip the elevation prompt and just launch the server on :443 / :8080. Stopping the server will leave your hosts file intact.</p>
+            <p style="margin-top:.75rem;"><strong>Certificate renewal.</strong> In versions after v1.9.15 the certificate lasts one year. The app's log warns you 30 days ahead; repeat step 1 with the new file when it does. Easy Setup renews it for you.</p>
             <p style="margin-top:.75rem; color: var(--text-muted); font-size:.9rem;">Note: binding to port 443 still requires admin on most Windows setups. If start-up fails, either run DirtForever as administrator once (Easy Setup will still be off) or grant your user account port-443 permission.</p>
         </div>
     </div>
@@ -245,16 +246,17 @@
   certutil -addstore Root ~/.config/dirtforever/certs/dr2server-cert.pem</code></pre>
             <p style="margin-top:.5rem; color: var(--text-muted); font-size:.85rem;">If <code style="color:var(--accent-bright)">protontricks</code> is not installed, use the Proton-bundled wine directly: <code style="color:var(--accent-bright)">WINEPREFIX=~/.steam/steam/steamapps/compatdata/690790/pfx ~/.steam/steam/steamapps/common/Proton*/files/bin/wine certutil -addstore Root ~/.config/dirtforever/certs/dr2server-cert.pem</code></p>
             <p style="margin-top:.75rem;"><strong>4. Run DirtForever with Easy Setup off.</strong> Launch the app, uncheck <em>Easy Setup Mode</em>, and click <strong>START</strong>. The server binds :443 and :8080 without any polkit prompt.</p>
+            <p style="margin-top:.75rem;"><strong>Certificate renewal.</strong> In versions after v1.9.15 the certificate lasts one year. The app's log warns you 30 days ahead; repeat step 3 with the new file when it does. Easy Setup renews it for you.</p>
         </div>
     </div>
 
     <div class="container">
         <h2 class="section-title" style="font-size:1.5rem;"><span class="accent">//</span> UNINSTALLING (WINDOWS)</h2>
         <div class="install-uninstall">
-            <p>Run <strong>DirtForever.exe --setup</strong> to reconfigure, or to fully remove:</p>
+            <p>In versions after v1.9.15, first press <strong>Remove certificate and hosts entries</strong> on the app's <em>Advanced</em> tab and skip steps 2 and 3. Otherwise:</p>
             <p style="margin-top:.5rem;">1. Delete <code style="color:var(--accent-bright)">DirtForever.exe</code></p>
             <p>2. Remove hosts entries: open <code style="color:var(--accent-bright)">C:\Windows\System32\drivers\etc\hosts</code> as admin and delete the <code style="color:var(--accent-bright)"># BEGIN DIRTFOREVER</code> block</p>
-            <p>3. Remove the certificate via <code style="color:var(--accent-bright)">certmgr.msc</code> (look under Trusted Root for "dirtforever")</p>
+            <p>3. Remove the certificate: open <code style="color:var(--accent-bright)">certlm.msc</code> &rarr; <em>Trusted Root Certification Authorities</em> &rarr; <em>Certificates</em> and delete every <code style="color:var(--accent-bright)">prod.egonet.codemasters.com</code> entry. If you imported it yourself with <code style="color:var(--accent-bright)">certmgr.msc</code>, delete it there.</p>
             <p>4. Delete config: <code style="color:var(--accent-bright)">%APPDATA%\DirtForever\</code></p>
         </div>
     </div>
