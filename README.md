@@ -53,7 +53,7 @@ On Windows the game only accepts a server certificate issued by a Codemasters ro
 
 Not available: leagues (they were run from Codemasters' website), delta and wager events, and a page for these events on dirtforever.net.
 
-Support was built from recorded RaceNet traffic. Signing in, the events list and event details have been confirmed in the Windows version; finishing a stage has not. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
+Support was built from recorded RaceNet traffic. Signing in, the events list, finishing a single-stage event and its leaderboard have been confirmed in the Windows version, without a game token. Events with several stages, credit rewards and leaderboards shared through dirtforever.net have not been tried in the game yet. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
 
 On Linux, the native version should need nothing more, as it was seen not to verify certificates. If you force Proton, START patches `drt.exe` as on Windows. Neither has been tried yet.
 
