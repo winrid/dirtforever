@@ -9,6 +9,7 @@ import os
 import ssl
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography import x509
@@ -18,6 +19,7 @@ from cryptography.x509.oid import NameOID
 
 import dirtforever as df
 from dr2server import dr1_patch
+from tests.gui_scroll_probe import GUI_SOURCE, nested_function_source
 
 DER = serialization.Encoding.DER
 BEFORE, AFTER = 5000, 7000
@@ -181,6 +183,87 @@ def test_the_exe_is_found_in_a_second_steam_library(tmp_path: Path) -> None:
     assert dr1_patch.find_exe([steam]) is None, "the native Linux version has no drt.exe"
     (game / "drt.exe").write_bytes(b"MZ")
     assert dr1_patch.find_exe([steam]) == game / "drt.exe"
+
+
+def test_the_log_only_promises_a_backup_that_exists(exe: Path, certs: Path, tmp_path: Path) -> None:
+    _patch(exe, certs)
+    assert "original is kept as drt.exe" in df.dr1_patched_message(exe)
+    # Another install (other certificates) patches it again, without a backup.
+    dr1_patch.backup_path(exe).unlink()
+    assert _patch(exe, tmp_path / "other")[1]
+    message = df.dr1_patched_message(exe)
+    assert "no backup" in message and "Verify integrity" in message and "kept" not in message
+
+
+def test_the_log_tells_a_native_install_from_a_missing_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dr1_patch, "_steam_roots", lambda: [tmp_path])
+    message = df.dr1_no_exe_message()
+    assert message.startswith("WARNING") and "dr1_exe_path" in message and "Proton" in message
+    game = tmp_path / "steamapps" / "common" / "DiRT Rally"
+    game.mkdir(parents=True)
+    (tmp_path / "steamapps" / "appmanifest_310560.acf").write_text(
+        '"installdir" "DiRT Rally"', encoding="utf-8")
+    message = df.dr1_no_exe_message()
+    assert "native Linux version" in message and str(game) in message
+    assert "WARNING" not in message
+
+
+@pytest.fixture
+def undo(exe: Path, certs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Press the undo button; returns (log lines, START state, undo state)."""
+    monkeypatch.setattr(df, "CERTS_DIR", certs)
+    monkeypatch.setattr(df, "find_dr1_exe", lambda config: exe)
+    certs.mkdir()
+    for name in ("cert", "key"):
+        (certs / f"dr2-{name}.pem").write_text("x")
+
+    def press():
+        class Button(dict):
+            configure = dict.update
+
+        class NowThread:
+            def __init__(self, target, daemon):
+                self.start = target
+
+        start, button, lines = Button(state="normal"), Button(state="normal"), []
+        namespace = {
+            **vars(df), "IS_WIN": False, "hosts_configured": lambda: False,
+            "remove_cert_from_dr2_prefix": lambda: (True, ""), "load_config": dict,
+            "CERT_PATH": certs / "dr2-cert.pem", "KEY_PATH": certs / "dr2-key.pem",
+            "start_btn": start, "uninstall_btn": button, "log": lines.append,
+            "root": SimpleNamespace(after=lambda ms, call: call()),
+            "threading": SimpleNamespace(Thread=NowThread),
+        }
+        exec(nested_function_source(GUI_SOURCE, "run_gui", "_undo_system_changes"), namespace)
+        namespace["_undo_system_changes"]()
+        return lines, start["state"], button["state"]
+
+    return press
+
+
+def test_undo_restores_the_exe_and_deletes_both_games_certificates(undo, exe: Path, certs: Path) -> None:
+    original = exe.read_bytes()
+    _patch(exe, certs)
+    lines, *states = undo()
+    assert exe.read_bytes() == original and not list(certs.iterdir())
+    assert lines[-1] == "Certificate and hosts entries removed."
+    assert states == ["normal", "normal"]
+
+
+def test_an_unexpected_undo_error_does_not_lock_the_buttons(
+        undo, exe: Path, certs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch(exe, certs)
+
+    def broken(path):
+        raise RuntimeError("surprise")
+
+    monkeypatch.setattr(dr1_patch, "restore", broken)
+    lines, *states = undo()
+    assert states == ["normal", "normal"]
+    assert "not everything was removed" in lines[-1] and "surprise" in lines[-1]
+    # DR2's undo went through; the exe is still patched, so its files stay.
+    assert sorted(p.name for p in certs.iterdir()) == ["dr1-server-cert.pem", "dr1-server-key.pem"]
 
 
 def test_the_selected_game_defaults_to_dr2() -> None:

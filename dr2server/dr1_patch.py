@@ -65,8 +65,8 @@ def _steam_roots() -> List[Path]:
             home / ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
 
 
-def find_exe(steam_roots: Optional[List[Path]] = None) -> Optional[Path]:
-    """``drt.exe`` of the Steam install, None when there is none."""
+def _install_dirs(steam_roots: Optional[List[Path]]) -> Iterator[Path]:
+    """Where Steam says the game is, whichever version of it that is."""
     for root in _steam_roots() if steam_roots is None else steam_roots:
         libraries = [root]
         try:
@@ -84,10 +84,18 @@ def find_exe(steam_roots: Optional[List[Path]] = None) -> Optional[Path]:
             except OSError:
                 continue
             found = re.search(r'"installdir"\s+"([^"]+)"', manifest)
-            exe = apps / "common" / (found.group(1) if found else "DiRT Rally") / EXE_NAME
-            if exe.is_file():
-                return exe
-    return None
+            yield apps / "common" / (found.group(1) if found else "DiRT Rally")
+
+
+def find_exe(steam_roots: Optional[List[Path]] = None) -> Optional[Path]:
+    """``drt.exe`` of the Steam install, None when there is none."""
+    return next((folder / EXE_NAME for folder in _install_dirs(steam_roots)
+                 if (folder / EXE_NAME).is_file()), None)
+
+
+def find_install_dir(steam_roots: Optional[List[Path]] = None) -> Optional[Path]:
+    """The game's folder, also when it holds no ``drt.exe`` (native version)."""
+    return next((folder for folder in _install_dirs(steam_roots) if folder.is_dir()), None)
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +146,12 @@ def _find_root(data: bytes) -> Tuple[int, int, bool]:
 
 def _cert_paths(certs_dir: Path) -> Dr1Cert:
     return Dr1Cert(certs_dir / "dr1-server-cert.pem", certs_dir / "dr1-server-key.pem")
+
+
+def remove_certs(certs_dir: Path) -> None:
+    """Delete the server certificate and key.  ``patch`` makes new ones."""
+    for path in _cert_paths(certs_dir):
+        path.unlink(missing_ok=True)
 
 
 def _load_root(paths: Dr1Cert, size: int) -> Optional[bytes]:

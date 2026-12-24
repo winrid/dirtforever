@@ -861,6 +861,44 @@ def find_dr1_exe(config: dict) -> Optional[Path]:
     return found
 
 
+def dr1_patched_message(exe: Path) -> str:
+    """What to log after patching drt.exe."""
+    from dr2server import dr1_patch
+    backup = dr1_patch.backup_path(exe)
+    if backup.is_file():
+        return f"Patched {exe}. The original is kept as {backup.name}."
+    # It was patched before, by another install, and the backup is gone.
+    return (f"Patched {exe}. It was already patched before and there is no backup of the "
+            "original. To get that back, use Steam's \"Verify integrity of game files\".")
+
+
+def dr1_no_exe_message() -> str:
+    """What to log on Linux when there is no drt.exe to patch."""
+    from dr2server import dr1_patch
+    folder = dr1_patch.find_install_dir()
+    if folder is not None:
+        return (f"No drt.exe in {folder}, so this looks like the native Linux version, which "
+                "needs no patch. If you use Proton, let Steam finish installing the Windows "
+                "version, then press Stop and START again.")
+    return ("WARNING: DiRT Rally was not found in your Steam libraries, so nothing was patched. "
+            "The native Linux version should work anyway. With Proton the game will not connect "
+            "until drt.exe is patched: press Stop, close DirtForever, add "
+            f"\"dr1_exe_path\": \"/full/path/to/drt.exe\" to {CONFIG_PATH}, then press START again.")
+
+
+def undo_dr1_patch(config: dict) -> Optional[Path]:
+    """Restore drt.exe and delete the certificate made for it.
+
+    Returns the exe if it was restored, None when it was not patched. On an
+    error the certificate stays, because the patched exe still relies on it.
+    """
+    from dr2server import dr1_patch
+    exe = find_dr1_exe(config)
+    restored = exe is not None and dr1_patch.restore(exe)
+    dr1_patch.remove_certs(CERTS_DIR)
+    return exe if restored else None
+
+
 def save_config(config: dict) -> None:
     DIRTFOREVER_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -1666,23 +1704,26 @@ def run_gui():
                             problems.append(msg)
                 if hosts_configured():
                     problems.append("the hosts entries are still present")
-                exe = find_dr1_exe(load_config())
-                if exe is not None:
-                    from dr2server import dr1_patch
-                    try:
-                        if dr1_patch.restore(exe):
-                            root.after(0, lambda: log(f"Restored the original {exe}."))
-                    except dr1_patch.PatchError as exc:
-                        problems.append(str(exc))
                 if not problems:
                     # Kept on failure: on Linux the file is how a retry finds
                     # the cert to remove.
                     CERT_PATH.unlink(missing_ok=True)
                     KEY_PATH.unlink(missing_ok=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                problems.append(str(exc))
+            # Everything, here and below: done() has to run, or START and
+            # this button stay disabled until a restart.
+            except Exception as exc:
+                problems.append(str(exc) or repr(exc))
+
+            # On its own, so that neither game's undo can stop the other's.
+            restored = None
+            try:
+                restored = undo_dr1_patch(load_config())
+            except Exception as exc:
+                problems.append(f"DiRT Rally (2015): {str(exc) or repr(exc)}")
 
             def done():
+                if restored is not None:
+                    log(f"Restored the original {restored}.")
                 if problems:
                     log("WARNING: not everything was removed: " + "; ".join(problems))
                 else:
@@ -2046,7 +2087,12 @@ def run_gui():
         dr1_cert["current"] = None
         dr1_exe: Optional[Path] = None
         if config["game"] == GAME_DR1:
-            dr1_exe = find_dr1_exe(config)
+            try:
+                dr1_exe = find_dr1_exe(config)
+            except Exception as exc:    # or START stays disabled
+                log(f"Not started: could not look for drt.exe: {str(exc) or repr(exc)}")
+                set_status(False)
+                return
             if dr1_exe is None and IS_WIN:
                 log("DiRT Rally was not found in your Steam libraries. Please pick drt.exe.")
                 picked = filedialog.askopenfilename(
@@ -2075,13 +2121,11 @@ def run_gui():
                         root.after(0, lambda e=exc: log(f"Not started: {e}."))
                         root.after(0, lambda: set_status(False, "drt.exe not patched"))
                         return
-                    root.after(0, lambda c=changed: log(
-                        f"Patched {dr1_exe}. The original is kept as "
-                        f"{dr1_patch.backup_path(dr1_exe).name}." if c else
-                        "drt.exe is already patched."))
+                    patch_msg = (dr1_patched_message(dr1_exe) if changed
+                                 else "drt.exe is already patched.")
+                    root.after(0, lambda m=patch_msg: log(m))
                 elif config["game"] == GAME_DR1:
-                    root.after(0, lambda: log(
-                        "No drt.exe found. The native Linux version needs no patch."))
+                    root.after(0, lambda m=dr1_no_exe_message(): log(m))
 
                 # The server loads the cert in both modes. Easy Setup replaces a
                 # cert as soon as it should go. Manual mode leaves a working one
