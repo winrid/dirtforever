@@ -262,6 +262,7 @@ def test_startup_calls_match_the_captured_types(local: Tuple[App, Game]) -> None
     _, game = local
     gid = {"GameId": Int16(10)}
     assert game.call("LoginService.GetCurrentVersion", gid, {"Version": "ui32"}) == {"Version": 8}
+    assert len(game.headers["X-EgoNet-SessionID"]) == 32
     login = game.login()
     assert login["Name"] == ME and login["PrincipalId"] > 0
     assert len(game.session) == 32

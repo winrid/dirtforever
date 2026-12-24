@@ -81,6 +81,12 @@ def _int(params: Dict[str, Any], key: str, default: int = 0) -> int:
     return int(value) if isinstance(value, (int, float)) else default
 
 
+def _new_session() -> Dict[str, str]:
+    """The header RaceNet put on its answers to the two calls that are made
+    without a session: GetCurrentVersion and Login."""
+    return {"X-EgoNet-SessionID": secrets.token_hex(16).upper()}
+
+
 def principal_id(username: str) -> int:
     """Stable account id for a player.
 
@@ -115,7 +121,8 @@ class Dr1Service:
         self._unsent: List[_Submission] = []
         self._sender: Optional[threading.Thread] = None
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dr1Response]] = {
-            "LoginService.GetCurrentVersion": lambda p: Dr1Response({"Version": UInt32(_VERSION)}),
+            "LoginService.GetCurrentVersion": lambda p: Dr1Response(
+                {"Version": UInt32(_VERSION)}, headers=_new_session()),
             "LoginService.Login": self._login,
             "LoginService.Tick": self._tick,
             "RaceNet.CheckAccountLinked": lambda p: Dr1Response({"IsLinked": True}),
@@ -187,7 +194,7 @@ class Dr1Service:
                 "SubjectId": UInt64(0),
                 "OculusId": UInt64(0),
             },
-            headers={"X-EgoNet-SessionID": secrets.token_hex(16).upper()},
+            headers=_new_session(),
         )
 
     def _learn_steam_id(self, presence: List[Dict[str, Any]]) -> None:
