@@ -418,6 +418,36 @@ class DirtForeverClient:
         result = self._post("/api/game/career", {"discipline": discipline, "state": state})
         return bool(result and result.get("ok"))
 
+    # ------------------------------------------------------------------
+    # DiRT Rally (2015), see dr1.py
+    # ------------------------------------------------------------------
+
+    def get_dr1_events(self) -> List[Dict[str, Any]]:
+        """Running DR1 events as ``{"event", "entries"}``; empty on error."""
+        result = self._get("/api/game/dr1/events")
+        if not result or not result.get("ok"):
+            log.warning("get_dr1_events: empty or error response")
+            return []
+        return list(result.get("boards", []))
+
+    def get_dr1_event(self, event_id: int) -> Optional[Dict[str, Any]]:
+        """One DR1 event, running or finished, as ``{"event", "entries"}``."""
+        result = self._get(f"/api/game/dr1/events/{event_id}")
+        return result.get("board") if result and result.get("ok") else None
+
+    def submit_dr1_stage(self, event_id: int, **result: Any) -> Optional[Dict[str, Any]]:
+        """Submit a DR1 stage time.
+
+        ``{"ok": True}`` when it is on record, ``{"ok": False, "error"}`` when
+        it was refused for good, None when it is worth sending again.
+        """
+        return self._post("/api/game/dr1/stage-complete", {"event_id": event_id, **result})
+
+    def set_dr1_steam_id(self, steam_id: int) -> bool:
+        """Link the player's Steam ID so friends find them on leaderboards."""
+        reply = self._post("/api/game/dr1/steam-id", {"steam_id": str(steam_id)})
+        return bool(reply and reply.get("ok"))
+
     def submit_time_trial(
         self,
         vehicle_class_id: int,

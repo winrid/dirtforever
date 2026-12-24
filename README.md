@@ -41,6 +41,22 @@ Or run from source: `git clone https://github.com/winrid/dirtforever && cd dirtf
 - Multiplayer / Time Trial ghosts
 - In-game currency / store (uses placeholder data)
 
+### DiRT Rally (2015)
+
+The same program also serves the first DiRT Rally, whose RaceNet closed in November 2025. Set it up as above, pick **DiRT Rally (2015)** at the top of the window, press **START** and launch the game. The server runs for one game at a time: press Stop to switch.
+
+On Windows the game only accepts a server certificate issued by a Codemasters root stored inside `drt.exe`. START replaces that root with one made on your PC, so close the game first. The original stays next to it as `drt.exe.dirtforever-original.bak`. To undo this, press **Remove certificate and hosts entries** on the Advanced tab or use Steam's "Verify integrity of game files". When Steam updates or verifies the game, the next START patches it again.
+
+- RaceNet Events: two dailies, two weeklies and a monthly, with credit rewards
+- Leaderboards shared through your dirtforever.net account, including the friends list. For that your Steam ID is stored with your account and shown to other players' games, as RaceNet did
+- Without a game token, events still work but results last only until you close DirtForever
+
+Not available: leagues (they were run from Codemasters' website), delta and wager events, and a page for these events on dirtforever.net.
+
+Support was built from recorded RaceNet traffic. Signing in, the events list, finishing a single-stage event and its leaderboard have been confirmed in the Windows version, without a game token. Events with several stages, credit rewards and leaderboards shared through dirtforever.net have not been tried in the game yet. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
+
+On Linux, the native version should need nothing more, as it was seen not to verify certificates. If you force Proton, START patches `drt.exe` as on Windows. Neither has been tried yet.
+
 ### Uninstalling
 
 In versions after v1.9.15, **Remove certificate and hosts entries** on the app's Advanced tab undoes the system changes. By hand:
@@ -72,6 +88,9 @@ rm -rf ~/.config/dirtforever
 | `server.py` | Entry point |
 | `dr2server/httpd.py` | HTTPS server, request capture, EgoNet RPC dispatch, upstream proxy |
 | `dr2server/dispatcher.py` | RPC method handlers |
+| `dr2server/dr1.py` | DiRT Rally (2015) method handlers, picked by the `/RP11/` request path |
+| `dr2server/dr1_events.py` | DiRT Rally (2015) event calendar and ranking rules, shared with `web/` |
+| `dr2server/dr1_patch.py` | Replaces the root certificate inside DiRT Rally (2015)'s `drt.exe` |
 | `dr2server/egonet.py` | Binary stream codec (EgoNet wire format) |
 | `dr2server/models.py` | Typed data structures for correct binary encoding |
 | `dr2server/game_data.py` | IntEnum IDs for locations, tracks, vehicles |

@@ -31,8 +31,12 @@ REMOVED = "<removed: private>"
 # Login.Login carries the Steam auth ticket; RaceNet.* carries the account
 # sign-in.  Their request and response bodies are dropped entirely.  Note
 # the trailing dot: RaceNetCareerLadder.* and RaceNetChallenges.* are the
-# game data we want.
-_PRIVATE_METHOD_PREFIXES = ("Login.", "RaceNet.")
+# game data we want.  The last two are DiRT Rally (2015): its login, and its
+# leaderboard call, which lists the Steam IDs and names of the player's friends.
+_PRIVATE_METHOD_PREFIXES = ("Login.", "RaceNet.", "LoginService.",
+                            "AsyncChallenge.GetLeaderboard")
+# DiRT Rally (2015) telemetry ids that stay the same for a PC or an account.
+_TELEMETRY_IDS = ("DeviceId", "UserId", "TrackingId")
 _SESSION_HEADER = "x-egonet-sessionid"
 _FUNCTION_HEADER = "x-egonet-function"
 
@@ -75,6 +79,18 @@ def _scrub_session(headers: Any) -> None:
             headers[key] = SESSION_PLACEHOLDER
 
 
+def _remove_telemetry_ids(decoded: Any) -> bool:
+    """Blank the ids in a DR1 telemetry event; False when it has none."""
+    try:
+        data = decoded["Statistics"]["Data"]
+        found = [key for key in _TELEMETRY_IDS if key in data]
+    except (KeyError, TypeError):
+        return False
+    for key in found:
+        data[key] = REMOVED
+    return bool(found)
+
+
 def sanitize_capture(data: Dict[str, Any]) -> Dict[str, Any]:
     """A deep copy of one capture file's JSON with the private parts removed.
 
@@ -91,6 +107,11 @@ def sanitize_capture(data: Dict[str, Any]) -> Dict[str, Any]:
     private = capture_method(out).startswith(_PRIVATE_METHOD_PREFIXES)
     if isinstance(decoded, dict) and "SteamTicket" in decoded:
         private = True
+    if str(out.get("path", "")).upper().startswith("/RP11/") and not private:
+        if _remove_telemetry_ids(decoded):
+            for key in ("body_text", "body_base64"):
+                if key in out:
+                    out[key] = REMOVED
     if private:
         for key in ("body_text", "body_base64", "decoded_body"):
             if key in out:

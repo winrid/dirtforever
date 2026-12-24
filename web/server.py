@@ -10,6 +10,7 @@ import hmac
 import logging
 import secrets
 import smtplib
+import time
 import uuid
 import random
 from collections.abc import Callable
@@ -39,6 +40,7 @@ from flask_wtf.csrf import CSRFProtect
 # LocationId / TrackModelId / VehicleClassId tables instead of duplicating
 # them here. The package is stdlib-only, so this adds no runtime deps.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from dr2server import dr1_events  # noqa: E402
 from dr2server.game_data import (  # noqa: E402
     Location,
     Track,
@@ -102,8 +104,10 @@ TIME_TRIALS_DIR = os.path.join(DATA_DIR, 'time_trials')
 # into get_all_events() (which would serve them to the game and the /events
 # list before the user has submitted).
 CHAMP_DRAFTS_DIR = os.path.join(DATA_DIR, 'championship_drafts')
+DR1_RESULTS_DIR = os.path.join(DATA_DIR, 'dr1_results')
 
-for d in (USERS_DIR, CLUBS_DIR, EVENTS_DIR, RESULTS_DIR, TIME_TRIALS_DIR, CHAMP_DRAFTS_DIR):
+for d in (USERS_DIR, CLUBS_DIR, EVENTS_DIR, RESULTS_DIR, TIME_TRIALS_DIR, CHAMP_DRAFTS_DIR,
+          DR1_RESULTS_DIR):
     os.makedirs(d, exist_ok=True)
 
 
@@ -4427,6 +4431,135 @@ def api_game_auth() -> Response | tuple[Response, int]:
         'linked': False,
         'steam_name': steam_name,
     })
+
+
+# ── DiRT Rally (2015) ────────────────────────────────────
+# Events are computed from the calendar (dr2server/dr1_events.py), so only the
+# results are stored, one file per event.  Kept apart from RESULTS_DIR and
+# EVENTS_DIR: every DR2 page and endpoint scans those.
+
+def _dr1_results_path(event_id: int) -> str:
+    return os.path.join(DR1_RESULTS_DIR, f'{int(event_id)}.json')
+
+
+def _dr1_prepare_results(event_id: int) -> str:
+    """The results file of an event, created if missing, started over if broken.
+
+    A write that was cut off would otherwise refuse every later result.  The
+    broken content is kept next to it.  Works under the lock on the file
+    itself, so players finishing at once cannot undo each other's results.
+    """
+    path = _dr1_results_path(event_id)
+    with open(path, 'a+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            content = f.read()
+            try:
+                json.loads(content)
+            except ValueError:
+                if content:
+                    app.logger.error('broken DR1 results %s, starting over', path)
+                    with open(f'{path}.broken-{secrets.token_hex(4)}', 'w') as kept:
+                        kept.write(content)
+                f.truncate(0)
+                json.dump({'event_id': event_id, 'entries': []}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return path
+
+
+def _dr1_board(event: dict[str, Any]) -> dict[str, Any]:
+    path = _dr1_results_path(event['id'])
+    try:
+        entries = _load(path)['entries'] if os.path.exists(path) else []
+    except ValueError:
+        # A write that was cut off.  Lose this board, not the events screen.
+        app.logger.exception('unreadable DR1 results %s', path)
+        entries = []
+    return {
+        'event': event,
+        'entries': [{**e, 'steam_id': int((get_user(e['username']) or {}).get('dr1_steam_id', 0))}
+                    for e in entries],
+    }
+
+
+@app.route('/api/game/dr1/events')
+@csrf.exempt  # type: ignore[untyped-decorator]
+@game_auth_required
+def api_game_dr1_events() -> Response:
+    """Return the running DR1 events with their results."""
+    return jsonify({'ok': True, 'boards': [
+        _dr1_board(e) for e in dr1_events.active_events(time.time())]})
+
+
+@app.route('/api/game/dr1/events/<int:event_id>')
+@csrf.exempt  # type: ignore[untyped-decorator]
+@game_auth_required
+def api_game_dr1_event(event_id: int) -> Response | tuple[Response, int]:
+    """Return one DR1 event, running or finished, with its results."""
+    event = dr1_events.build_event(event_id)
+    if event is None or event['start'] > time.time():
+        return _api_error('event not found', 404)
+    return jsonify({'ok': True, 'board': _dr1_board(event)})
+
+
+@app.route('/api/game/dr1/stage-complete', methods=['POST'])
+@csrf.exempt  # type: ignore[untyped-decorator]
+@game_auth_required
+def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
+    """Record a DR1 stage time.  The first time per stage stands.
+
+    A refusal by the rules is a 200 with ok False: the game server sends a
+    result again after an HTTP error, and these would never pass.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error('invalid payload')
+    try:
+        event_id = int(data['event_id'])
+        stage_id = int(data['stage_id'])
+        time_ms = int(data['time_ms'])
+        vehicle_id = int(data['vehicle_id'])
+        nationality_id = int(data.get('nationality_id', 0))
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return _api_error(f'invalid payload: {exc}')
+    event = dr1_events.build_event(event_id)
+    if event is None:
+        return _api_error('event not found', 404)
+    error = dr1_events.submission_error(event, stage_id, time_ms, vehicle_id,
+                                        nationality_id, time.time())
+    if error:
+        return _api_error(error, 200)
+
+    path = _dr1_prepare_results(event_id)
+    with _atomic_update(path) as results:
+        error = dr1_events.record_stage(
+            results['entries'], g.game_user, stage_id, time_ms, vehicle_id,
+            nationality_id=nationality_id,
+            using_wheel=bool(data.get('using_wheel', False)),
+            using_assists=bool(data.get('using_assists', False)),
+        )
+    if error:
+        return _api_error(error, 200)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/game/dr1/steam-id', methods=['POST'])
+@csrf.exempt  # type: ignore[untyped-decorator]
+@game_auth_required
+def api_game_dr1_steam_id() -> Response | tuple[Response, int]:
+    """Remember the player's Steam ID, used to match in-game friends lists."""
+    data = request.get_json(silent=True)
+    steam_id = str(data.get('steam_id', '')) if isinstance(data, dict) else ''
+    # 64-bit ids of individual accounts: 76561197960265728 plus 32 bits.
+    if not re.fullmatch(r'7656119\d{10}', steam_id):
+        return _api_error('invalid steam_id')
+    with _atomic_update(_user_path(g.game_user)) as user:
+        user['dr1_steam_id'] = steam_id
+    return jsonify({'ok': True})
 
 
 # ── Time Trial helpers ───────────────────────────────────

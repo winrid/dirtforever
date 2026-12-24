@@ -28,6 +28,11 @@ if IS_WIN:
 
 DR2_STEAM_APPID = 690790
 
+GAME_DR2 = "dr2"
+GAME_DR1 = "dr1"
+# In the order the selector shows them.
+GAMES = {GAME_DR2: "DiRT Rally 2.0", GAME_DR1: "DiRT Rally (2015)"}
+
 # Cap elevation calls at 5 minutes — if polkit/UAC hangs, surface it as a
 # failure in the GUI log instead of leaving the worker thread stuck forever.
 ELEVATION_TIMEOUT_SECONDS = 300
@@ -841,6 +846,80 @@ def load_config() -> dict:
     return {}
 
 
+def selected_game(config: dict) -> str:
+    game = config.get("game")
+    return game if game in GAMES else GAME_DR2
+
+
+def find_dr1_exe(config: dict) -> Optional[Path]:
+    """DiRT Rally's drt.exe: the Steam install, or where the player said it is."""
+    from dr2server import dr1_patch
+    found = dr1_patch.find_exe()
+    if found is None and config.get("dr1_exe_path"):
+        picked = Path(config["dr1_exe_path"])
+        found = picked if picked.is_file() else None
+    return found
+
+
+def patch_dr1_exe(config: dict, exe: Path, picked: bool):
+    """``dr1_patch.patch``, remembering a drt.exe the player picked by hand.
+
+    Only one that works is remembered. On Windows a remembered one that stops
+    working is forgotten, so that the next START asks for the file again.
+    """
+    from dr2server import dr1_patch
+    try:
+        result = dr1_patch.patch(exe, CERTS_DIR, _write_private_file)
+    except dr1_patch.UnsupportedExeError:
+        # Linux has no file picker: there the player wrote the path by hand.
+        if IS_WIN and config.get("dr1_exe_path") and Path(config["dr1_exe_path"]) == exe:
+            del config["dr1_exe_path"]
+            save_config(config)
+        raise
+    if picked:
+        config["dr1_exe_path"] = str(exe)
+        save_config(config)
+    return result
+
+
+def dr1_patched_message(exe: Path) -> str:
+    """What to log after patching drt.exe."""
+    from dr2server import dr1_patch
+    backup = dr1_patch.backup_path(exe)
+    if backup.is_file():
+        return f"Patched {exe}. The original is kept as {backup.name}."
+    # It was patched before, by another install, and the backup is gone.
+    return (f"Patched {exe}. It was already patched before and there is no backup of the "
+            "original. To get that back, use Steam's \"Verify integrity of game files\".")
+
+
+def dr1_no_exe_message() -> str:
+    """What to log on Linux when there is no drt.exe to patch."""
+    from dr2server import dr1_patch
+    folder = dr1_patch.find_install_dir()
+    if folder is not None:
+        return (f"No drt.exe in {folder}, so this looks like the native Linux version, which "
+                "needs no patch. If you use Proton, let Steam finish installing the Windows "
+                "version, then press Stop and START again.")
+    return ("WARNING: DiRT Rally was not found in your Steam libraries, so nothing was patched. "
+            "The native Linux version should work anyway. With Proton the game will not connect "
+            "until drt.exe is patched: press Stop, close DirtForever, add "
+            f"\"dr1_exe_path\": \"/full/path/to/drt.exe\" to {CONFIG_PATH}, then press START again.")
+
+
+def undo_dr1_patch(config: dict) -> Optional[Path]:
+    """Restore drt.exe and delete the certificate made for it.
+
+    Returns the exe if it was restored, None when it was not patched. On an
+    error the certificate stays, because the patched exe still relies on it.
+    """
+    from dr2server import dr1_patch
+    exe = find_dr1_exe(config)
+    restored = exe is not None and dr1_patch.restore(exe)
+    dr1_patch.remove_certs(CERTS_DIR)
+    return exe if restored else None
+
+
 def save_config(config: dict) -> None:
     DIRTFOREVER_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -926,7 +1005,7 @@ def _linux_elevated_remove_hosts() -> bool:
 
 def run_gui():
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    from tkinter import filedialog, ttk, messagebox
 
     config = load_config()
     server_thread: Optional[threading.Thread] = None
@@ -969,7 +1048,7 @@ def run_gui():
             pass
 
     # Center on screen
-    w, h = 440, 560
+    w, h = 440, 640
     x = (root.winfo_screenwidth() - w) // 2
     y = (root.winfo_screenheight() - h) // 2
     root.geometry(f"{w}x{h}+{x}+{y}")
@@ -1104,6 +1183,54 @@ def run_gui():
              fg=ACCENT, bg=BG).pack(side="left")
     tk.Label(header, text="Community Rally Server", font=(UI_FONT, 9),
              fg=MUTED, bg=BG).pack(side="left", padx=(10, 0), pady=(6, 0))
+
+    # --- Game selector ---
+    game_var = tk.StringVar(value=selected_game(config))
+    game_frame = tk.Frame(main_tab, bg=BG)
+    game_frame.pack(fill="x", padx=20, pady=(8, 0))
+    game_buttons = []
+    for column, (game_id, game_name) in enumerate(GAMES.items()):
+        game_frame.columnconfigure(column, weight=1, uniform="game")
+        button = tk.Radiobutton(
+            game_frame, text=game_name, value=game_id, variable=game_var,
+            indicatoron=False, font=(UI_FONT, 10, "bold"),
+            bg=BG_ELEVATED, fg=TEXT, selectcolor=ACCENT,
+            activebackground=BORDER, activeforeground=TEXT, disabledforeground=MUTED,
+            relief="flat", offrelief="flat", bd=0, highlightthickness=0,
+            cursor="hand2", pady=7,
+        )
+        button.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 5, 0))
+        game_buttons.append(button)
+    game_note = tk.Label(
+        game_frame, font=(UI_FONT, 8), fg=MUTED, bg=BG, anchor="w", justify="left",
+        wraplength=400,
+        text=("START changes the certificate inside drt.exe so the game accepts this server. "
+              "The original is kept next to it. Close the game first."),
+    )
+
+    def _show_game():
+        for button in game_buttons:
+            chosen = button.cget("value") == game_var.get()
+            button.configure(fg="#111" if chosen else TEXT,
+                             disabledforeground="#111" if chosen else MUTED)
+        if game_var.get() == GAME_DR1:
+            game_note.grid(row=1, column=0, columnspan=len(GAMES), sticky="w", pady=(5, 0))
+        else:
+            game_note.grid_remove()
+
+    def _on_game_selected():
+        config["game"] = game_var.get()
+        save_config(config)
+        _show_game()
+
+    def _lock_game(locked: bool):
+        """The server runs for one game, so no switching until Stop."""
+        for button in game_buttons:
+            button.configure(state="disabled" if locked else "normal")
+
+    for button in game_buttons:
+        button.configure(command=_on_game_selected)
+    _show_game()
 
     # --- Token config ---
     token_frame = tk.Frame(main_tab, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -1567,7 +1694,8 @@ def run_gui():
     tk.Label(
         uninstall_card,
         text=("Before uninstalling DirtForever: removes its trusted TLS "
-              "certificate and its hosts file entries. Start sets them up again."),
+              "certificate and its hosts file entries, and puts DiRT Rally's "
+              "original drt.exe back. Start sets them up again."),
         font=(UI_FONT, 8), fg=TEXT, bg=BG_CARD, wraplength=ADV_WRAP,
         justify="left", anchor="w",
     ).pack(fill="x", padx=12, pady=(0, 4))
@@ -1602,10 +1730,21 @@ def run_gui():
                     # the cert to remove.
                     CERT_PATH.unlink(missing_ok=True)
                     KEY_PATH.unlink(missing_ok=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                problems.append(str(exc))
+            # Everything, here and below: done() has to run, or START and
+            # this button stay disabled until a restart.
+            except Exception as exc:
+                problems.append(str(exc) or repr(exc))
+
+            # On its own, so that neither game's undo can stop the other's.
+            restored = None
+            try:
+                restored = undo_dr1_patch(load_config())
+            except Exception as exc:
+                problems.append(f"DiRT Rally (2015): {str(exc) or repr(exc)}")
 
             def done():
+                if restored is not None:
+                    log(f"Restored the original {restored}.")
                 if problems:
                     log("WARNING: not everything was removed: " + "; ".join(problems))
                 else:
@@ -1799,7 +1938,8 @@ def run_gui():
         if running:
             status_dot.configure(fg=GREEN)
             status_label.configure(text="Running")
-            status_detail.configure(text=detail or "Launch DR2 to play")
+            status_detail.configure(text=detail or f"Launch {GAMES[game_var.get()]} to play")
+            _lock_game(True)
             start_btn.configure(state="disabled", bg=BG_ELEVATED)
             stop_btn.configure(state="normal", bg=RED, fg=TEXT)
         else:
@@ -1808,6 +1948,17 @@ def run_gui():
             status_detail.configure(text=detail)
             start_btn.configure(state="normal", bg=GREEN)
             stop_btn.configure(state="disabled", bg=BG_ELEVATED, fg=MUTED)
+            _lock_game(False)
+
+    # Certificate a patched drt.exe accepts; None to use the regular one.
+    dr1_cert: dict = {"current": None}
+
+    def _warn_if_no_dr1_events(client):
+        if not client.get_dr1_events():
+            root.after(0, lambda: log(
+                "WARNING: the website sent no DiRT Rally events, so Online Events will be "
+                "empty in the game. To play with events and results kept on this PC only, "
+                "press Stop, clear the game token, Save and Start again."))
 
     def server_worker():
         """Run the game server in a background thread."""
@@ -1815,6 +1966,8 @@ def run_gui():
             # Import and configure server
             cert = config.get("cert_path", str(CERT_PATH))
             key = config.get("key_path", str(KEY_PATH))
+            if dr1_cert["current"] is not None:
+                cert, key = (str(p) for p in dr1_cert["current"])
             api_url = config.get("api_url", API_URL)
             api_token = config.get("game_token")
             data_root = str(_data_dir())
@@ -1838,8 +1991,8 @@ def run_gui():
             if api_token:
                 sys.argv += ["--api-token", api_token]
 
-            from dr2server.httpd import build_arg_parser, App, ProxyAll, create_server
-            import ssl
+            from dr2server.httpd import (
+                build_arg_parser, App, ProxyAll, create_server, create_ssl_context)
             import time
 
             args = build_arg_parser().parse_args()
@@ -1888,8 +2041,7 @@ def run_gui():
             servers.append(http_server)
 
             if args.ssl_cert and args.ssl_key:
-                ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ssl_context.load_cert_chain(certfile=args.ssl_cert, keyfile=args.ssl_key)
+                ssl_context = create_ssl_context(args.ssl_cert, args.ssl_key)
                 https_server = create_server(args.host, args.https_port, app, ssl_context=ssl_context)
                 servers.append(https_server)
 
@@ -1899,6 +2051,9 @@ def run_gui():
             server_running.set()
             root.after(0, lambda: set_status(True))
             root.after(0, lambda: log("Server listening on HTTPS :443 and HTTP :8080"))
+            if selected_game(config) == GAME_DR1 and api_client and api_token:
+                threading.Thread(
+                    target=_warn_if_no_dr1_events, args=(api_client,), daemon=True).start()
             if racenet_capture:
                 root.after(0, lambda d=capture_dir: log(
                     f"RaceNet capture session: forwarding every call to "
@@ -1945,13 +2100,54 @@ def run_gui():
     def on_start():
         nonlocal config, server_thread
         config = load_config()
+        config["game"] = game_var.get()
         start_btn.configure(state="disabled")
-        log("Starting DirtForever...")
+        _lock_game(True)
+        log(f"Starting DirtForever for {GAMES[game_var.get()]}...")
+
+        dr1_cert["current"] = None
+        dr1_exe: Optional[Path] = None
+        dr1_picked = False
+        if config["game"] == GAME_DR1:
+            try:
+                dr1_exe = find_dr1_exe(config)
+            except Exception as exc:    # or START stays disabled
+                log(f"Not started: could not look for drt.exe: {str(exc) or repr(exc)}")
+                set_status(False)
+                return
+            if dr1_exe is None and IS_WIN:
+                log("DiRT Rally was not found in your Steam libraries. Please pick drt.exe.")
+                picked = filedialog.askopenfilename(
+                    title="Where is DiRT Rally's drt.exe?",
+                    filetypes=[("DiRT Rally", "drt.exe")])
+                if not picked:
+                    log("Not started: DirtForever needs drt.exe to set up DiRT Rally.")
+                    set_status(False)
+                    return
+                dr1_exe = Path(picked)
+                dr1_picked = True
 
         def setup_and_start():
             nonlocal config
             try:
                 easy_setup = easy_setup_var.get()
+
+                # First, so that a failure leaves the system as it was.
+                if dr1_exe is not None:
+                    from dr2server import dr1_patch
+                    try:
+                        dr1_cert["current"], changed = patch_dr1_exe(
+                            config, dr1_exe, dr1_picked)
+                    except dr1_patch.PatchError as exc:
+                        root.after(0, lambda e=exc: log(
+                            f"Not started, could not use {dr1_exe}: {e}."))
+                        root.after(0, lambda: set_status(False, "drt.exe not patched"))
+                        return
+                    patch_msg = (dr1_patched_message(dr1_exe) if changed
+                                 else "drt.exe is already patched.")
+                    root.after(0, lambda m=patch_msg: log(m))
+                elif config["game"] == GAME_DR1:
+                    root.after(0, lambda m=dr1_no_exe_message(): log(m))
 
                 # The server loads the cert in both modes. Easy Setup replaces a
                 # cert as soon as it should go. Manual mode leaves a working one
@@ -1968,7 +2164,7 @@ def run_gui():
                     config["cert_path"] = str(CERT_PATH)
                     config["key_path"] = str(KEY_PATH)
                     save_config(config)
-                    if not easy_setup:
+                    if not easy_setup and dr1_exe is None:
                         root.after(0, lambda: log(
                             f"WARNING: the game will not connect until you trust {CERT_PATH}. "
                             "See dirtforever.net/install#manual"))
@@ -2064,12 +2260,13 @@ def run_gui():
                                         return
 
                     # Cert into DR2 prefix (no elevation; user owns the prefix).
-                    root.after(0, lambda: log("Installing TLS cert into DR2 Proton prefix..."))
-                    ok, msg = install_cert_into_dr2_prefix(CERT_PATH)
-                    if ok:
-                        root.after(0, lambda m=msg: log(m))
-                    else:
-                        root.after(0, lambda m=msg: log(f"Cert install: {m}"))
+                    if config["game"] == GAME_DR2:
+                        root.after(0, lambda: log("Installing TLS cert into DR2 Proton prefix..."))
+                        ok, msg = install_cert_into_dr2_prefix(CERT_PATH)
+                        if ok:
+                            root.after(0, lambda m=msg: log(m))
+                        else:
+                            root.after(0, lambda m=msg: log(f"Cert install: {m}"))
 
                 # Check for token
                 if not config.get("game_token"):
