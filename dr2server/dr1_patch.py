@@ -37,6 +37,10 @@ class PatchError(Exception):
     """Why the game could not be patched, worded for the player."""
 
 
+class UnsupportedExeError(PatchError):
+    """The file itself is the problem: trying it again will not help."""
+
+
 class Dr1Cert(NamedTuple):
     cert_path: Path     # server certificate followed by its root
     key_path: Path
@@ -133,7 +137,7 @@ def _find_root(data: bytes) -> Tuple[int, int, bool]:
     originals = list(_embedded_certs(data, ORIGINAL_CN))
     ours = list(_embedded_certs(data, LOCAL_CN))
     if len(originals) + len(ours) != 1:
-        raise PatchError(
+        raise UnsupportedExeError(
             "this drt.exe is not one DirtForever knows how to patch. If another mod changed it, "
             "use Steam's \"Verify integrity of game files\" and try again")
     offset, size = (originals or ours)[0]
@@ -214,7 +218,7 @@ def _new_root(paths: Dr1Cert, size: int, write_private: Callable[[Path, bytes], 
     root = next((r for r in map(root_with, range(max(0, guess - 12), max(0, guess + 1)))
                  if len(r.public_bytes(der)) == size), None)
     if root is None:
-        raise PatchError("could not make a certificate that fits this drt.exe")
+        raise UnsupportedExeError("could not make a certificate that fits this drt.exe")
 
     server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server = (

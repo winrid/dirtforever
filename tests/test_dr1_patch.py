@@ -185,6 +185,51 @@ def test_the_exe_is_found_in_a_second_steam_library(tmp_path: Path) -> None:
     assert dr1_patch.find_exe([steam]) == game / "drt.exe"
 
 
+@pytest.fixture
+def config_file(certs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(df, "CERTS_DIR", certs)
+    monkeypatch.setattr(df, "DIRTFOREVER_DIR", tmp_path)
+    monkeypatch.setattr(df, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(dr1_patch, "_steam_roots", list)
+    return tmp_path / "config.json"
+
+
+def test_only_a_picked_exe_that_works_is_remembered(exe: Path, config_file: Path) -> None:
+    wrong = exe.with_name("wrong.exe")
+    wrong.write_bytes(b"MZ" + bytes(4000))
+    with pytest.raises(dr1_patch.PatchError):
+        df.patch_dr1_exe(df.load_config(), wrong, picked=True)
+    assert df.find_dr1_exe(df.load_config()) is None, "the next START asks again"
+    assert df.patch_dr1_exe(df.load_config(), exe, picked=True)[1]
+    assert df.find_dr1_exe(df.load_config()) == exe
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_remembered_exe_that_stops_working_is_forgotten_on_windows(
+        exe: Path, config_file: Path, monkeypatch: pytest.MonkeyPatch, windows: bool) -> None:
+    monkeypatch.setattr(df, "IS_WIN", windows)
+    df.save_config({"dr1_exe_path": str(exe), "game_token": "t"})
+    exe.write_bytes(b"MZ" + bytes(4000))
+    with pytest.raises(dr1_patch.UnsupportedExeError):
+        df.patch_dr1_exe(df.load_config(), exe, picked=False)
+    assert ("dr1_exe_path" in df.load_config()) is not windows
+    assert df.load_config()["game_token"] == "t"
+
+
+def test_a_running_game_does_not_make_the_exe_forgotten(
+        exe: Path, config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(df, "IS_WIN", True)
+    df.save_config({"dr1_exe_path": str(exe)})
+
+    def locked(src, dst):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(dr1_patch.os, "replace", locked)
+    with pytest.raises(dr1_patch.PatchError, match="Close DiRT Rally"):
+        df.patch_dr1_exe(df.load_config(), exe, picked=False)
+    assert df.find_dr1_exe(df.load_config()) == exe
+
+
 def test_the_log_only_promises_a_backup_that_exists(exe: Path, certs: Path, tmp_path: Path) -> None:
     _patch(exe, certs)
     assert "original is kept as drt.exe" in df.dr1_patched_message(exe)

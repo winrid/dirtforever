@@ -861,6 +861,27 @@ def find_dr1_exe(config: dict) -> Optional[Path]:
     return found
 
 
+def patch_dr1_exe(config: dict, exe: Path, picked: bool):
+    """``dr1_patch.patch``, remembering a drt.exe the player picked by hand.
+
+    Only one that works is remembered. On Windows a remembered one that stops
+    working is forgotten, so that the next START asks for the file again.
+    """
+    from dr2server import dr1_patch
+    try:
+        result = dr1_patch.patch(exe, CERTS_DIR, _write_private_file)
+    except dr1_patch.UnsupportedExeError:
+        # Linux has no file picker: there the player wrote the path by hand.
+        if IS_WIN and config.get("dr1_exe_path") and Path(config["dr1_exe_path"]) == exe:
+            del config["dr1_exe_path"]
+            save_config(config)
+        raise
+    if picked:
+        config["dr1_exe_path"] = str(exe)
+        save_config(config)
+    return result
+
+
 def dr1_patched_message(exe: Path) -> str:
     """What to log after patching drt.exe."""
     from dr2server import dr1_patch
@@ -2086,6 +2107,7 @@ def run_gui():
 
         dr1_cert["current"] = None
         dr1_exe: Optional[Path] = None
+        dr1_picked = False
         if config["game"] == GAME_DR1:
             try:
                 dr1_exe = find_dr1_exe(config)
@@ -2103,8 +2125,7 @@ def run_gui():
                     set_status(False)
                     return
                 dr1_exe = Path(picked)
-                config["dr1_exe_path"] = picked
-                save_config(config)
+                dr1_picked = True
 
         def setup_and_start():
             nonlocal config
@@ -2115,10 +2136,11 @@ def run_gui():
                 if dr1_exe is not None:
                     from dr2server import dr1_patch
                     try:
-                        dr1_cert["current"], changed = dr1_patch.patch(
-                            dr1_exe, CERTS_DIR, _write_private_file)
+                        dr1_cert["current"], changed = patch_dr1_exe(
+                            config, dr1_exe, dr1_picked)
                     except dr1_patch.PatchError as exc:
-                        root.after(0, lambda e=exc: log(f"Not started: {e}."))
+                        root.after(0, lambda e=exc: log(
+                            f"Not started, could not use {dr1_exe}: {e}."))
                         root.after(0, lambda: set_status(False, "drt.exe not patched"))
                         return
                     patch_msg = (dr1_patched_message(dr1_exe) if changed
