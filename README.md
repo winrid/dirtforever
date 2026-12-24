@@ -61,13 +61,15 @@ protontricks-launch --appid 310560 certutil -addstore Root ~/.config/dirtforever
 
 ### Uninstalling
 
+In versions after v1.9.15, **Remove certificate and hosts entries** on the app's Advanced tab undoes the system changes. By hand:
+
 **Windows:**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\remove_windows_redirect.ps1
 ```
 
-Remove the certificate manually via `certmgr.msc` if desired. Config is stored at `%APPDATA%\DirtForever\config.json`.
+Remove the certificate in `certlm.msc`, under Trusted Root Certification Authorities: delete every `prod.egonet.codemasters.com` entry. Config is stored at `%APPDATA%\DirtForever\config.json`.
 
 **Linux:**
 

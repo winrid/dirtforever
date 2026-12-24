@@ -12,6 +12,8 @@ For each candidate LocationId:
 
 Writes results to runtime/discovery/locid_results.json (append-style, so
 interrupted runs don't lose data).
+
+Requires DR2_API_TOKEN to be set to your dirtforever.net game token.
 """
 from __future__ import annotations
 
@@ -113,7 +115,7 @@ def restart_server() -> None:
         "--data-dir", "data",
         "--capture-dir", "captures",
         "--api-url", "https://dirtforever.net",
-        "--api-token", "df_eabcf8c9db828ab400824dba6a020521",
+        "--api-token", os.environ["DR2_API_TOKEN"],
     ]
     f = open(f"{DISC}/server_loop.log", "ab")
     SERVER_PROC = subprocess.Popen(
@@ -271,6 +273,8 @@ def probe_one(loc_id: int, game_fresh: bool) -> Dict[str, Any]:
 
 
 def main() -> None:
+    if not os.environ.get("DR2_API_TOKEN"):
+        sys.exit("Set DR2_API_TOKEN to your game token from the dirtforever.net dashboard")
     os.makedirs(DISC, exist_ok=True)
     results: List[Dict[str, Any]] = []
     if os.path.exists(RESULTS_FILE):

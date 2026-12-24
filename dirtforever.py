@@ -7,6 +7,7 @@ PyInstaller compiles this file into a single executable via build_exe.py.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -307,6 +309,7 @@ ADMIN_HELPER_OK = 0
 ADMIN_HELPER_BAD_OP = 1
 ADMIN_HELPER_EXCEPTION = 2
 ADMIN_HELPER_CERT_FAILED = 3   # hosts written, but cert trust install failed
+ADMIN_HELPER_STALE_CERT = 4    # all done, but an old trusted cert could not be removed
 
 
 def _run_admin_helper(op: str) -> int:
@@ -318,11 +321,21 @@ def _run_admin_helper(op: str) -> int:
             # Hosts first: it's the part the game can't work without. A cert
             # failure is reported separately so the parent can say so.
             add_hosts()
-            if IS_WIN and cert_exists() and not install_cert_trust():
-                return ADMIN_HELPER_CERT_FAILED
+            if IS_WIN and cert_exists():
+                if not install_cert_trust():
+                    return ADMIN_HELPER_CERT_FAILED
+                if not remove_trusted_certs(keep=_cert_der()):
+                    return ADMIN_HELPER_STALE_CERT
             return ADMIN_HELPER_OK
         if op == "stop":
+            # The cert stays trusted: it is no use for anything but the
+            # redirected domains, and START would only have to add it again.
             remove_hosts()
+            return ADMIN_HELPER_OK
+        if op == "uninstall":
+            remove_hosts()
+            if IS_WIN and not remove_trusted_certs():
+                return ADMIN_HELPER_STALE_CERT
             return ADMIN_HELPER_OK
     except Exception:
         return ADMIN_HELPER_EXCEPTION
@@ -333,18 +346,28 @@ def _run_admin_helper(op: str) -> int:
 # TLS certificate
 # ---------------------------------------------------------------------------
 
+# The cert goes into a machine-wide trust store, so it can do as little as the
+# job allows: it is not a CA (it cannot vouch for any other site), it is only
+# good for TLS servers (an unrestricted trusted cert could also sign code), and
+# it is short-lived. Versions up to v1.9.15 installed a 10-year CA instead, so
+# anyone who copied the key could have impersonated any site to that PC.
+CERT_ORG = "DirtForever"
+CERT_VALID_DAYS = 365
+CERT_RENEW_DAYS = 30
+
+
 def generate_cert() -> None:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     CERTS_DIR.mkdir(parents=True, exist_ok=True)
     hosts = REDIRECT_DOMAINS + ["localhost"]
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "DirtForever"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, CERT_ORG),
         x509.NameAttribute(NameOID.COMMON_NAME, hosts[0]),
     ])
     now = datetime.now(timezone.utc)
@@ -354,71 +377,225 @@ def generate_cert() -> None:
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=3650))
+        .not_valid_after(now + timedelta(days=CERT_VALID_DAYS))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), critical=False)
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(key, hashes.SHA256())
     )
-    CERT_PATH.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    KEY_PATH.write_bytes(key.private_bytes(
+    _write_private_file(KEY_PATH, key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.TraditionalOpenSSL,
         encryption_algorithm=serialization.NoEncryption(),
     ))
+    CERT_PATH.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
+def _write_private_file(path: Path, data: bytes) -> None:
+    """Write a file only its owner can read. Recreated rather than rewritten:
+    the mode only applies at creation, and older versions left the key
+    world-readable on Linux. (On Windows the profile's ACL covers it.)"""
+    path.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
+        f.write(data)
 
 
 def cert_exists() -> bool:
     return CERT_PATH.exists() and KEY_PATH.exists()
 
 
-def install_cert_trust() -> bool:
-    """Install cert into the Windows machine Root store. Returns True on success.
+def _cert_is_restricted(cert) -> bool:
+    """True if the cert can only ever act as a TLS server for its own names."""
+    from cryptography import x509
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+
+    try:
+        constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        usages = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    except (x509.ExtensionNotFound, ValueError):
+        return False
+    return not constraints.ca and list(usages) == [ExtendedKeyUsageOID.SERVER_AUTH]
+
+
+def cert_problem() -> tuple[Optional[str], bool]:
+    """Check the cert on disk. Returns (problem, usable).
+
+    problem is None when the cert is fine, otherwise why it should be replaced.
+    usable says whether the server can still run on it in the meantime.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    if not cert_exists():
+        return "none exists yet", False
+    try:
+        cert = x509.load_pem_x509_certificate(CERT_PATH.read_bytes())
+        key = serialization.load_pem_private_key(KEY_PATH.read_bytes(), password=None)
+        matches = cert.public_key() == key.public_key()
+    except Exception:
+        return "the current one is unreadable", False
+    if not matches:
+        return "the current one does not match its key", False
+    left = cert.not_valid_after_utc - datetime.now(timezone.utc)
+    if left <= timedelta(0):
+        return "the current one has expired", False
+    if not _cert_is_restricted(cert):
+        return "the current one is the old type that can vouch for any website", True
+    if left <= timedelta(days=CERT_RENEW_DAYS):
+        return f"the current one expires in {left.days} days", True
+    return None, True
+
+
+def _cert_der() -> Optional[bytes]:
+    import ssl
+    try:
+        return ssl.PEM_cert_to_DER_cert(CERT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _is_own_cert(der: bytes) -> bool:
+    """True for a self-signed cert that some DirtForever version generated."""
+    if CERT_ORG.encode() not in der:
+        return False  # cheap: skips parsing everything else in the store
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    try:
+        cert = x509.load_der_x509_certificate(der)
+        orgs = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)]
+        return cert.subject == cert.issuer and orgs == [CERT_ORG]
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Windows: cert trust in the machine Root store
+# ---------------------------------------------------------------------------
+
+@contextmanager
+def _machine_root_store(readonly: bool = False):
+    """Open the Windows machine Root store, yielding (crypt32, store).
 
     Uses crypt32 directly instead of shelling out to `certutil -addstore Root`,
     which is a common malware behavior that AV heuristics weigh against us.
-    Must run elevated (the helper child is).
+    Anyone can open it readonly; writing needs elevation.
     """
-    import ssl
     import ctypes.wintypes as wt
 
-    X509_ASN_ENCODING = 0x1
-    CERT_STORE_ADD_REPLACE_EXISTING = 3
+    class CERT_CONTEXT(ctypes.Structure):
+        _fields_ = [
+            ("dwCertEncodingType", wt.DWORD),
+            ("pbCertEncoded", ctypes.c_void_p),
+            ("cbCertEncoded", wt.DWORD),
+            ("pCertInfo", ctypes.c_void_p),
+            ("hCertStore", ctypes.c_void_p),
+        ]
+
+    PCERT_CONTEXT = ctypes.POINTER(CERT_CONTEXT)
     CERT_STORE_PROV_SYSTEM_W = 10
     # Same store `certutil -addstore Root` targets: HKLM, trusted for every
     # user on the machine (CertOpenSystemStore would pick the elevating
     # admin's per-user store, which isn't necessarily the player's).
     CERT_SYSTEM_STORE_LOCAL_MACHINE = 0x00020000
-
-    try:
-        der = ssl.PEM_cert_to_DER_cert(CERT_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    CERT_STORE_READONLY_FLAG = 0x00008000
 
     crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     crypt32.CertOpenStore.argtypes = [
         ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.LPCWSTR,
     ]
     crypt32.CertOpenStore.restype = ctypes.c_void_p
+    crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wt.DWORD]
+    crypt32.CertCloseStore.restype = wt.BOOL
     crypt32.CertAddEncodedCertificateToStore.argtypes = [
         ctypes.c_void_p, wt.DWORD, ctypes.c_char_p, wt.DWORD, wt.DWORD, ctypes.c_void_p,
     ]
     crypt32.CertAddEncodedCertificateToStore.restype = wt.BOOL
-    crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wt.DWORD]
-    crypt32.CertCloseStore.restype = wt.BOOL
+    crypt32.CertEnumCertificatesInStore.argtypes = [ctypes.c_void_p, PCERT_CONTEXT]
+    crypt32.CertEnumCertificatesInStore.restype = PCERT_CONTEXT
+    crypt32.CertDuplicateCertificateContext.argtypes = [PCERT_CONTEXT]
+    crypt32.CertDuplicateCertificateContext.restype = PCERT_CONTEXT
+    crypt32.CertDeleteCertificateFromStore.argtypes = [PCERT_CONTEXT]
+    crypt32.CertDeleteCertificateFromStore.restype = wt.BOOL
 
+    flags = CERT_SYSTEM_STORE_LOCAL_MACHINE | (CERT_STORE_READONLY_FLAG if readonly else 0)
     store = crypt32.CertOpenStore(
-        ctypes.c_void_p(CERT_STORE_PROV_SYSTEM_W), 0, None,
-        CERT_SYSTEM_STORE_LOCAL_MACHINE, "ROOT",
+        ctypes.c_void_p(CERT_STORE_PROV_SYSTEM_W), 0, None, flags, "ROOT",
     )
     if not store:
-        return False
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return bool(crypt32.CertAddEncodedCertificateToStore(
-            store, X509_ASN_ENCODING, der, len(der),
-            CERT_STORE_ADD_REPLACE_EXISTING, None,
-        ))
+        yield crypt32, store
     finally:
         crypt32.CertCloseStore(store, 0)
+
+
+def _store_certs(crypt32, store):
+    """Yield (context, der) for every cert in the store. A context is only
+    valid until the next one is fetched; duplicate it to keep it."""
+    ctx = crypt32.CertEnumCertificatesInStore(store, None)
+    while ctx:
+        yield ctx, ctypes.string_at(ctx.contents.pbCertEncoded, ctx.contents.cbCertEncoded)
+        ctx = crypt32.CertEnumCertificatesInStore(store, ctx)  # frees the previous one
+
+
+def cert_trusted() -> bool:
+    """True if the machine Root store holds the cert on disk. No elevation needed."""
+    der = _cert_der()
+    if der is None:
+        return False
+    try:
+        with _machine_root_store(readonly=True) as (crypt32, store):
+            # A full pass, not any(): running the loop out frees the last context.
+            return sum(d == der for _, d in _store_certs(crypt32, store)) > 0
+    except OSError:
+        return False
+
+
+def install_cert_trust() -> bool:
+    """Trust the cert on disk machine-wide. Returns True on success.
+
+    Must run elevated (the helper child is). The file is user-writable, so this
+    refuses anything broader than the cert generate_cert() makes.
+    """
+    from cryptography import x509
+
+    X509_ASN_ENCODING = 0x1
+    CERT_STORE_ADD_REPLACE_EXISTING = 3
+
+    der = _cert_der()
+    if der is None:
+        return False
+    try:
+        if not _cert_is_restricted(x509.load_der_x509_certificate(der)):
+            return False
+        with _machine_root_store() as (crypt32, store):
+            return bool(crypt32.CertAddEncodedCertificateToStore(
+                store, X509_ASN_ENCODING, der, len(der),
+                CERT_STORE_ADD_REPLACE_EXISTING, None,
+            ))
+    except (OSError, ValueError):
+        return False
+
+
+def remove_trusted_certs(keep: Optional[bytes] = None) -> bool:
+    """Drop every DirtForever cert from the machine Root store except `keep` (DER).
+
+    Goes by what is in the store, not by the files on disk, so it also catches
+    certs whose files are long gone. Must run elevated.
+    """
+    try:
+        with _machine_root_store() as (crypt32, store):
+            # Collect first: deleting while enumerating invalidates the walk.
+            stale = [
+                crypt32.CertDuplicateCertificateContext(ctx)
+                for ctx, der in _store_certs(crypt32, store)
+                if der != keep and _is_own_cert(der)
+            ]
+            # A list, so one failure does not stop the rest from being deleted.
+            return all([crypt32.CertDeleteCertificateFromStore(ctx) for ctx in stale])
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -463,23 +640,40 @@ def _find_proton_wine() -> Optional[Path]:
 
 
 def install_cert_into_dr2_prefix(cert_path: Path) -> tuple[bool, str]:
-    """Trust the cert inside DR2's Proton/Wine prefix. Returns (ok, message).
+    """Trust the cert inside DR2's Proton/Wine prefix. Returns (ok, message)."""
+    ok, msg = _dr2_prefix_certutil("-addstore", "Root", str(cert_path))
+    return ok, f"Cert trusted {msg}." if ok else msg
 
-    The message is either a success summary or a copy-pasteable manual command.
+
+def remove_cert_from_dr2_prefix() -> tuple[bool, str]:
+    """Stop trusting the cert on disk inside DR2's prefix. Returns (ok, message).
+
+    By thumbprint: every DirtForever cert has the same subject, so a name could
+    match a different one than intended.
     """
+    der = _cert_der()
+    if der is None:
+        return False, "the cert file is unreadable, so it cannot be looked up."
+    ok, msg = _dr2_prefix_certutil("-delstore", "Root", hashlib.sha1(der).hexdigest())
+    return ok, f"Cert removed {msg}." if ok else msg
+
+
+def _dr2_prefix_certutil(*args: str) -> tuple[bool, str]:
+    """Run `certutil <args>` inside DR2's Proton/Wine prefix. Returns (ok, message).
+
+    The message says how it ran, or why not plus a copy-pasteable command.
+    """
+    command = " ".join(args)
     # Prefer protontricks-launch when available — it handles prefix discovery
     # and picks the correct Proton wine for this AppID automatically.
     if shutil.which("protontricks-launch"):
         try:
             result = subprocess.run(
-                [
-                    "protontricks-launch", "--appid", str(DR2_STEAM_APPID),
-                    "certutil", "-addstore", "Root", str(cert_path),
-                ],
+                ["protontricks-launch", "--appid", str(DR2_STEAM_APPID), "certutil", *args],
                 capture_output=True, text=True, timeout=120,
             )
             if result.returncode == 0:
-                return True, "Cert trusted via protontricks-launch."
+                return True, "via protontricks-launch"
         except subprocess.TimeoutExpired:
             pass  # Fall through to the wine-direct path below.
 
@@ -489,7 +683,7 @@ def install_cert_into_dr2_prefix(cert_path: Path) -> tuple[bool, str]:
             "Could not locate DR2's Proton prefix at "
             "~/.steam/steam/steamapps/compatdata/690790/pfx. "
             "Launch DiRT Rally 2.0 once via Steam (Proton) to create it, then click START again. "
-            f"Manual command:\n  WINEPREFIX=<dr2-pfx> wine certutil -addstore Root {cert_path}"
+            f"Manual command:\n  WINEPREFIX=<dr2-pfx> wine certutil {command}"
         )
         return False, manual
 
@@ -502,7 +696,7 @@ def install_cert_into_dr2_prefix(cert_path: Path) -> tuple[bool, str]:
         manual = (
             "No Proton wine binary found under ~/.steam/.../common/Proton*/files/bin/wine "
             "and no system 'wine' on PATH. "
-            f"Manual command:\n  WINEPREFIX={pfx} wine certutil -addstore Root {cert_path}"
+            f"Manual command:\n  WINEPREFIX={pfx} wine certutil {command}"
         )
         return False, manual
 
@@ -510,16 +704,19 @@ def install_cert_into_dr2_prefix(cert_path: Path) -> tuple[bool, str]:
     env["WINEPREFIX"] = str(pfx)
     env["WINEDLLOVERRIDES"] = "mscoree=,mshtml="
     env.setdefault("WINEDEBUG", "-all")
-    result = subprocess.run(
-        [str(wine), "certutil", "-addstore", "Root", str(cert_path)],
-        env=env, capture_output=True, text=True, timeout=120,
-    )
-    if result.returncode == 0:
-        return True, f"Cert trusted in {pfx} via {wine}."
-    err = (result.stderr or result.stdout or "").strip().splitlines()[-1:] or [""]
+    try:
+        result = subprocess.run(
+            [str(wine), "certutil", *args],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode == 0:
+            return True, f"in {pfx} via {wine}"
+        err = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[-1]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err = str(exc)
     manual = (
-        f"wine certutil failed ({err[0]}). Try manually:\n"
-        f"  WINEPREFIX={pfx} '{wine}' certutil -addstore Root {cert_path}"
+        f"wine certutil failed ({err}). Try manually:\n"
+        f"  WINEPREFIX={pfx} '{wine}' certutil {command}"
     )
     return False, manual
 
@@ -702,6 +899,25 @@ def _linux_admin_stop_script() -> str:
         "open(hosts, 'wb').write(''.join(out).encode('utf-8'))\n"
         "print('ok')\n"
     )
+
+
+def _linux_elevated_remove_hosts() -> bool:
+    """Remove the /etc/hosts block via pkexec. False if no python3 can run it.
+    Callers check hosts_configured() to see whether it worked."""
+    helper_python = _system_python_for_helper()
+    if helper_python is None:
+        return False
+    helper = DIRTFOREVER_DIR / "_admin_stop.py"
+    helper.write_text(_linux_admin_stop_script(), encoding="utf-8")
+    try:
+        subprocess.run(
+            ["pkexec", str(helper_python), str(helper)],
+            capture_output=True, text=True,
+            timeout=ELEVATION_TIMEOUT_SECONDS,
+        )
+    finally:
+        helper.unlink(missing_ok=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1342,6 +1558,74 @@ def run_gui():
     _path_card(advanced_tab, "CAPTURES DIR", CAPTURES_DIR, "Open folder")
     _path_card(advanced_tab, "CONFIG", CONFIG_PATH, "Show in folder")
 
+    # --- Undo what Easy Setup changed on the system ---
+    uninstall_card = tk.Frame(advanced_tab, bg=BG_CARD,
+                              highlightbackground=BORDER, highlightthickness=1)
+    uninstall_card.pack(fill="x", padx=20, pady=5)
+    tk.Label(uninstall_card, text="SYSTEM CHANGES", font=(UI_FONT, 8, "bold"),
+             fg=MUTED, bg=BG_CARD).pack(anchor="w", padx=12, pady=(8, 2))
+    tk.Label(
+        uninstall_card,
+        text=("Before uninstalling DirtForever: removes its trusted TLS "
+              "certificate and its hosts file entries. Start sets them up again."),
+        font=(UI_FONT, 8), fg=TEXT, bg=BG_CARD, wraplength=ADV_WRAP,
+        justify="left", anchor="w",
+    ).pack(fill="x", padx=12, pady=(0, 4))
+
+    def _undo_system_changes():
+        # START stays disabled from the click until the server has stopped.
+        if str(start_btn["state"]) == "disabled":
+            log("Press Stop before removing the certificate and hosts entries.")
+            return
+        start_btn.configure(state="disabled")
+        uninstall_btn.configure(state="disabled")
+        log("Removing the certificate and hosts entries (admin required)...")
+
+        def worker():
+            problems = []
+            try:
+                if IS_WIN:
+                    rc = _windows_elevate_admin_helper("uninstall")
+                    if rc != ADMIN_HELPER_OK:
+                        problems.append(f"admin helper exited with code {rc}")
+                else:
+                    if hosts_configured() and not _linux_elevated_remove_hosts():
+                        problems.append("no python3 on PATH to edit /etc/hosts")
+                    if CERT_PATH.exists():
+                        ok, msg = remove_cert_from_dr2_prefix()
+                        if not ok:
+                            problems.append(msg)
+                if hosts_configured():
+                    problems.append("the hosts entries are still present")
+                if not problems:
+                    # Kept on failure: on Linux the file is how a retry finds
+                    # the cert to remove.
+                    CERT_PATH.unlink(missing_ok=True)
+                    KEY_PATH.unlink(missing_ok=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                problems.append(str(exc))
+
+            def done():
+                if problems:
+                    log("WARNING: not everything was removed: " + "; ".join(problems))
+                else:
+                    log("Certificate and hosts entries removed.")
+                start_btn.configure(state="normal")
+                uninstall_btn.configure(state="normal")
+
+            root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    uninstall_btn = tk.Button(
+        uninstall_card, text="Remove certificate and hosts entries",
+        font=(UI_FONT, 8, "bold"),
+        bg=ACCENT, fg="#111", activebackground=ACCENT_BRIGHT, activeforeground="#111",
+        relief="flat", cursor="hand2", padx=10, pady=2,
+        command=_undo_system_changes,
+    )
+    uninstall_btn.pack(anchor="w", padx=12, pady=(0, 8))
+
     verbose_logging_var = tk.BooleanVar(
         value=bool(config.get("verbose_logging", False)))
     verbose_card = tk.Frame(advanced_tab, bg=BG_CARD,
@@ -1668,20 +1952,37 @@ def run_gui():
             try:
                 easy_setup = easy_setup_var.get()
 
-                # Generate cert if missing (needed in both modes — server loads it).
-                if not cert_exists():
-                    root.after(0, lambda: log("Generating TLS certificate..."))
+                # The server loads the cert in both modes. Easy Setup replaces a
+                # cert as soon as it should go. Manual mode leaves a working one
+                # alone, since the player has to trust the new one by hand.
+                problem, usable = cert_problem()
+                if problem and (easy_setup or not usable):
+                    root.after(0, lambda p=problem: log(
+                        f"Generating a new TLS certificate ({p})..."))
+                    if IS_LINUX and CERT_PATH.exists():
+                        ok, msg = remove_cert_from_dr2_prefix()
+                        if not ok:
+                            root.after(0, lambda m=msg: log(f"Old cert not removed: {m}"))
                     generate_cert()
                     config["cert_path"] = str(CERT_PATH)
                     config["key_path"] = str(KEY_PATH)
                     save_config(config)
+                    if not easy_setup:
+                        root.after(0, lambda: log(
+                            f"WARNING: the game will not connect until you trust {CERT_PATH}. "
+                            "See dirtforever.net/install#manual"))
+                elif problem:
+                    root.after(0, lambda p=problem: log(
+                        f"WARNING: the TLS certificate should be replaced: {p}. Turn Easy Setup "
+                        f"on for one START, or delete {CERT_PATH}, remove it from your trusted "
+                        "root certificates, press START and trust the new one."))
 
                 if not easy_setup:
                     root.after(0, lambda: log(
                         "Easy Setup off - assuming hosts & cert trust are configured manually. "
                         "See dirtforever.net/install#manual"))
                 elif IS_WIN:
-                    if not hosts_configured():
+                    if not hosts_configured() or not cert_trusted():
                         root.after(0, lambda: log("Setting up hosts & cert trust (admin required)..."))
                         rc: Optional[int] = None
                         try:
@@ -1694,11 +1995,15 @@ def run_gui():
                             root.after(0, lambda: log(
                                 f"WARNING: Could not configure hosts (helper exit {rc}). "
                                 "Did you decline the admin prompt?"))
-                        elif rc == ADMIN_HELPER_CERT_FAILED:
+                        elif not cert_trusted():
                             root.after(0, lambda: log(
                                 "WARNING: Hosts configured, but installing the cert into the "
                                 "Windows Root store failed. The game will not trust the "
                                 "server; see dirtforever.net/install#manual."))
+                        elif rc == ADMIN_HELPER_STALE_CERT:
+                            root.after(0, lambda: log(
+                                "WARNING: Ready to play, but an old DirtForever cert could not "
+                                "be removed from the Windows Root store."))
                         elif rc != ADMIN_HELPER_OK:
                             root.after(0, lambda: log(
                                 f"WARNING: Hosts configured, but the admin helper exited "
@@ -1777,7 +2082,7 @@ def run_gui():
                 server_thread.start()
 
             except Exception as exc:
-                root.after(0, lambda: log(f"Setup error: {exc}"))
+                root.after(0, lambda e=exc: log(f"Setup error: {e}"))
                 root.after(0, lambda: set_status(False))
 
         threading.Thread(target=setup_and_start, daemon=True).start()
@@ -1807,22 +2112,9 @@ def run_gui():
                         root.after(0, lambda: log(
                             f"WARNING: admin helper exited with code {rc}; "
                             "hosts entries may still be present."))
-                else:
-                    helper_python = _system_python_for_helper()
-                    if helper_python is None:
-                        root.after(0, lambda: log(
-                            "WARNING: no python3 on PATH; cannot remove hosts entries."))
-                    else:
-                        helper = DIRTFOREVER_DIR / "_admin_stop.py"
-                        helper.write_text(_linux_admin_stop_script(), encoding="utf-8")
-                        try:
-                            subprocess.run(
-                                ["pkexec", str(helper_python), str(helper)],
-                                capture_output=True, text=True,
-                                timeout=ELEVATION_TIMEOUT_SECONDS,
-                            )
-                        finally:
-                            helper.unlink(missing_ok=True)
+                elif not _linux_elevated_remove_hosts():
+                    root.after(0, lambda: log(
+                        "WARNING: no python3 on PATH; cannot remove hosts entries."))
             except subprocess.TimeoutExpired:
                 root.after(0, lambda: log(
                     "WARNING: elevation prompt timed out after 5 minutes."))
