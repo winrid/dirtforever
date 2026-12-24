@@ -1,0 +1,162 @@
+{% extends 'base.html' %}
+{% block title %}New DiRT Rally (2015) Championship - {{ club.name }}{% endblock %}
+
+{# Element ids, classes, data attributes and field names are those of
+   championship_edit.html: enhance.js drives both pages. #}
+{% block content %}
+<section class="page-header">
+    <div class="container">
+        <div class="page-header-content">
+            <div>
+                <p class="page-breadcrumb">
+                    <a href="/clubs">Clubs</a> <span class="accent">/</span>
+                    <a href="/clubs/{{ club.id }}">{{ club.name }}</a> <span class="accent">/</span>
+                </p>
+                <h1 class="page-title">DiRT Rally (2015) Championship</h1>
+                <p class="page-subtitle text-muted">Members play it under Leagues in the first DiRT Rally. It does not show up in DiRT Rally 2.0.</p>
+            </div>
+        </div>
+    </div>
+</section>
+
+<section class="container">
+    <form id="championshipForm" method="post"
+          action="/clubs/{{ club.id }}/dr1-championship/new" class="champ-form"
+          data-max-events="{{ max_events }}" data-max-stages="{{ max_stages }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="card">
+            <div class="card-body">
+                <div class="create-event-grid">
+                    <div class="form-group">
+                        <label for="champ_name" class="form-label">Championship Name</label>
+                        <input type="text" id="champ_name" name="name" class="form-input" maxlength="60"
+                               value="{{ name }}" placeholder="e.g. Nordic Winter Series" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="start_at" class="form-label">Start Date and Time</label>
+                        <input type="datetime-local" id="start_at" name="start_at" class="form-input"
+                               min="{{ min_iso }}" value="{{ start_iso }}" required
+                               data-min-epoch="{{ min_epoch }}" data-start-epoch="{{ start_epoch }}">
+                        <input type="hidden" id="start_at_epoch" name="start_at_epoch" value="">
+                        <p class="form-hint" id="startAtZone"></p>
+                    </div>
+                </div>
+                {% if busy_for %}
+                <p class="form-hint accent">This club already has a DiRT Rally (2015) championship planned for
+                    the next {{ busy_for }}. The game shows one per club at a time.</p>
+                {% endif %}
+                <p class="form-hint">Events follow each other without a break. Each driver has one attempt per stage,
+                    and the first {{ points | length }} of every event score {{ points | join(', ') }} points.</p>
+            </div>
+        </div>
+
+        {% for event in events %}
+        {% set ei = loop.index0 %}
+        {% set total = events | length %}
+        {% set event_routes = routes.get(event.location, []) %}
+        {% set event_conditions = conditions.get(event.location, []) %}
+        <section class="card champ-event" id="event-{{ ei }}" data-event-index="{{ ei }}">
+            <div class="card-header champ-event-head">
+                <h2 class="card-title"><span class="accent">//</span> Event {{ ei + 1 }} of {{ total }}</h2>
+            </div>
+            <div class="card-body">
+                <div class="create-event-grid">
+                    <div class="form-group">
+                        <label class="form-label" for="loc-{{ ei }}">Location</label>
+                        <select id="loc-{{ ei }}" name="events[{{ ei }}][location]" class="form-input form-select champ-location">
+                            {% if event.location not in routes %}<option value="">Select location...</option>{% endif %}
+                            {% for loc in routes %}<option value="{{ loc }}" {% if event.location == loc %}selected{% endif %}>{{ loc }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="class-{{ ei }}">Vehicle Class</label>
+                        <select id="class-{{ ei }}" name="events[{{ ei }}][vehicle_class]" class="form-input form-select">
+                            {% for cid, label in vehicle_classes.items() %}<option value="{{ cid }}" {% if event.vehicle_class_id == cid %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="hours-{{ ei }}">Event Duration</label>
+                        <select id="hours-{{ ei }}" name="events[{{ ei }}][hours]" class="form-input form-select">
+                            {% for h, label in durations %}<option value="{{ h }}" {% if event.hours == h %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="service-{{ ei }}">Service Area</label>
+                        <select id="service-{{ ei }}" name="events[{{ ei }}][service]" class="form-input form-select">
+                            <option value="1" {% if event.service %}selected{% endif %}>Before stage 1, 3, 5...</option>
+                            <option value="0" {% if not event.service %}selected{% endif %}>None</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="lb-table-wrap champ-stage-wrap">
+                    <table class="lb-table champ-stage-table">
+                        <thead>
+                            <tr>
+                                <th class="champ-col-stage">Stage</th>
+                                <th>Route</th>
+                                <th>Time of Day / Weather</th>
+                                <th class="champ-col-actions">Remove</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for stage in event.stages %}
+                            {% set sj = loop.index0 %}
+                            <tr class="champ-stage-row">
+                                <td class="champ-col-stage mono">{{ '%02d'|format(sj + 1) }}</td>
+                                <td>
+                                    <select name="events[{{ ei }}][stages][{{ sj }}][route]" class="form-input form-select champ-route" aria-label="Route">
+                                        <option value="">{% if event_routes %}Select route...{% else %}Select a location first{% endif %}</option>
+                                        {% for tid, rname, km in event_routes %}
+                                        <option value="{{ tid }}" {% if stage.track_id == tid %}selected{% endif %}>{{ rname }} - {{ '%.2f'|format(km) }} km</option>
+                                        {% endfor %}
+                                    </select>
+                                </td>
+                                <td>
+                                    <select name="events[{{ ei }}][stages][{{ sj }}][conditions]" class="form-input form-select champ-conditions" aria-label="Time of day and weather">
+                                        {% if not event_conditions %}<option value="">Select a location first</option>{% endif %}
+                                        {% for cid, label in event_conditions %}
+                                        <option value="{{ cid }}" {% if stage.conditions == cid %}selected{% endif %}>{{ label }}</option>
+                                        {% endfor %}
+                                    </select>
+                                </td>
+                                <td class="champ-col-actions">
+                                    <button type="submit" name="action" value="delete_stage:{{ ei }}:{{ sj }}" formnovalidate
+                                            class="btn btn-ghost btn-sm" data-cc="del-stage" aria-label="Remove stage">&times;</button>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                        <tfoot>
+                            <tr>
+                                <td colspan="4">
+                                    <button type="submit" name="action" value="add_stage:{{ ei }}" formnovalidate
+                                            class="btn btn-ghost btn-sm" data-cc="add-stage">+ Add Stage</button>
+                                    <span class="form-hint champ-stage-hint"></span>
+                                </td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+
+                <div class="create-event-actions">
+                    <button type="submit" name="action" value="delete_event:{{ ei }}" formnovalidate
+                            class="btn btn-ghost" {% if total == 1 %}disabled{% endif %}>Delete Event</button>
+                </div>
+            </div>
+        </section>
+        {% endfor %}
+
+        <div class="champ-footer create-event-actions">
+            <button type="submit" name="action" value="create" class="btn btn-primary">Create Championship</button>
+            <button type="submit" name="action" value="add_event" formnovalidate class="btn btn-ghost"
+                    {% if events | length >= max_events %}disabled{% endif %}>+ Add Event</button>
+            <a href="/clubs/{{ club.id }}" class="btn btn-ghost">Cancel</a>
+        </div>
+    </form>
+</section>
+
+<script type="application/json" id="routesByLocation">{{ routes|tojson }}</script>
+<script type="application/json" id="stageCaps">{{ stage_caps|tojson }}</script>
+<script type="application/json" id="conditionsByLocation">{{ conditions|tojson }}</script>
+{% endblock %}

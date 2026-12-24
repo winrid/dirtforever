@@ -30,6 +30,8 @@ from werkzeug.serving import BaseWSGIServer, make_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
+_SUBDIRS = ("users", "clubs", "events", "results", "time_trials", "dr1_results",
+            "dr1_championships")
 
 
 class WebApp:
@@ -78,13 +80,13 @@ class WebApp:
             self._thread.join(timeout=5)
 
     def _make_subdirs(self) -> None:
-        for sub in ("users", "clubs", "events", "results", "time_trials", "dr1_results"):
+        for sub in _SUBDIRS:
             (self.data_dir / sub).mkdir(parents=True, exist_ok=True)
 
     def reset(self) -> None:
         """Wipe all per-test state from data/. Leaves directory structure intact."""
-        for sub in ("users", "clubs", "events", "results", "time_trials", "dr1_results"):
-            d = self.data_dir / sub
+        for sub in _SUBDIRS:
+            d =self.data_dir / sub
             if not d.exists():
                 continue
             for path in d.glob("*.json"):
