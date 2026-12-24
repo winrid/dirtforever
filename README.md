@@ -49,11 +49,12 @@ On Windows the game only accepts a server certificate issued by a Codemasters ro
 
 - RaceNet Events: two dailies, two weeklies and a monthly, with credit rewards
 - Leaderboards shared through your dirtforever.net account, including the friends list. For that your Steam ID is stored with your account and shown to other players' games, as RaceNet did
+- Club championships, shown under Leagues in the game: every club you are in on dirtforever.net is a league. A club's owner or admin makes one with **Create for DiRT Rally (2015)** on the club page and picks the stages, conditions, class and dates. They are separate from the club's DiRT Rally 2.0 championships. Standings use the same points. This needs a game token
 - Without a game token, events still work but results last only until you close DirtForever
 
-Not available: leagues (they were run from Codemasters' website), delta and wager events, and a page for these events on dirtforever.net.
+Not available: delta and wager events, and a page for the RaceNet Events on dirtforever.net.
 
-Support was built from recorded RaceNet traffic. Signing in, the events list, finishing a single-stage event and its leaderboard have been confirmed in the Windows version, without a game token. Events with several stages, credit rewards and leaderboards shared through dirtforever.net have not been tried in the game yet. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
+Support was built from recorded RaceNet traffic. Signing in, the events list, finishing a single-stage event and its leaderboard have been confirmed in the Windows version, without a game token. Club championships, events with several stages, credit rewards and leaderboards shared through dirtforever.net have not been tried in the game yet. If something fails, please open an issue with the zip from "Export last 2 days (sanitized)" on the Advanced tab.
 
 On Linux, the native version should need nothing more, as it was seen not to verify certificates. If you force Proton, START patches `drt.exe` as on Windows. Neither has been tried yet.
 
@@ -90,6 +91,7 @@ rm -rf ~/.config/dirtforever
 | `dr2server/dispatcher.py` | RPC method handlers |
 | `dr2server/dr1.py` | DiRT Rally (2015) method handlers, picked by the `/RP11/` request path |
 | `dr2server/dr1_events.py` | DiRT Rally (2015) event calendar and ranking rules, shared with `web/` |
+| `dr2server/dr1_leagues.py` | DiRT Rally (2015) club championships: stages, conditions, classes and points, shared with `web/` |
 | `dr2server/dr1_patch.py` | Replaces the root certificate inside DiRT Rally (2015)'s `drt.exe` |
 | `dr2server/egonet.py` | Binary stream codec (EgoNet wire format) |
 | `dr2server/models.py` | Typed data structures for correct binary encoding |

@@ -443,6 +443,14 @@ class DirtForeverClient:
         """
         return self._post("/api/game/dr1/stage-complete", {"event_id": event_id, **result})
 
+    def get_dr1_leagues(self) -> List[Dict[str, Any]]:
+        """The player's clubs as DR1 leagues; empty on error."""
+        result = self._get("/api/game/dr1/leagues")
+        if not result or not result.get("ok"):
+            log.warning("get_dr1_leagues: empty or error response")
+            return []
+        return list(result.get("leagues", []))
+
     def set_dr1_steam_id(self, steam_id: int) -> bool:
         """Link the player's Steam ID so friends find them on leaderboards."""
         reply = self._post("/api/game/dr1/steam-id", {"steam_id": str(steam_id)})

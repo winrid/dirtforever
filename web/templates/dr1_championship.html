@@ -1,0 +1,126 @@
+{% extends 'base.html' %}
+{% block title %}{{ season.name }} - {{ club.name }}{% endblock %}
+
+{% macro state_label(item) %}
+{% if item.state == 'upcoming' %}<span class="mono upcoming">Starts in {{ item.start_time | countdown }}</span>
+{% elif item.state == 'live' %}<span class="mono accent">Ends in {{ item.end_time | countdown }}</span>
+{% else %}<span class="mono text-muted">Finished</span>{% endif %}
+{% endmacro %}
+
+{% block content %}
+<section class="page-header">
+    <div class="container">
+        <div class="page-header-content">
+            <div>
+                <p class="page-breadcrumb">
+                    <a href="/clubs">Clubs</a> <span class="accent">/</span>
+                    <a href="/clubs/{{ club.id }}">{{ club.name }}</a> <span class="accent">/</span>
+                </p>
+                <h1 class="page-title">{{ season.name }}</h1>
+                <p class="page-subtitle text-muted">DiRT Rally (2015) championship &middot; {{ state_label(season) }}</p>
+            </div>
+        </div>
+    </div>
+</section>
+
+<div class="container">
+    {% if season.state != 'ended' %}
+    <div class="card reveal">
+        <div class="card-body">
+            {% if is_member %}
+            <p>To play, start the first DiRT Rally through DirtForever and open <strong>Leagues</strong>. This club is listed there as a league.</p>
+            {% else %}
+            <p>To play, <a href="/clubs/{{ club.id }}">join {{ club.name }}</a>, start the first DiRT Rally through DirtForever and open <strong>Leagues</strong>.</p>
+            {% endif %}
+            <p class="text-muted">Not set up yet? See <a href="https://github.com/winrid/dirtforever#dirt-rally-2015" target="_blank">how to install it</a>.</p>
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="card reveal">
+        <div class="card-header">
+            <h2 class="card-title"><span class="accent">//</span> Standings</h2>
+        </div>
+        <div class="card-body">
+            {% if standings %}
+            <div class="lb-table-wrap">
+            <table class="lb-table">
+                <thead><tr><th class="lb-pos">Pos</th><th class="lb-driver">Driver</th><th class="lb-time">Points</th></tr></thead>
+                <tbody>
+                {% for row in standings %}
+                    <tr class="{% if current_user and row.username == current_user.username %}lb-row-me{% endif %}">
+                        <td class="lb-pos"><span class="pos-badge pos-{{ loop.index }}">{{ loop.index }}</span></td>
+                        <td class="lb-driver">{{ row.username | user_flag }} <a href="/profile/{{ row.username }}">{{ row.username }}</a></td>
+                        <td class="lb-time mono">{{ row.points }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            {% else %}
+            <p class="text-muted empty-state">Nobody has driven yet.</p>
+            {% endif %}
+        </div>
+    </div>
+
+    {% for event in events %}
+    <div class="card reveal">
+        <div class="card-header">
+            <h2 class="card-title"><span class="accent">//</span> Event {{ loop.index }}: {{ event.location }}</h2>
+            <span class="text-muted">{{ event.vehicle_class }} &middot; {{ state_label(event) }}</span>
+        </div>
+        <div class="card-body">
+            <div class="stage-detail-list">
+                {% for stage in event.stages %}
+                <div class="stage-detail-row">
+                    <span class="stage-detail-num">S{{ loop.index }}</span>
+                    <span class="stage-detail-name">{{ stage.name }}</span>
+                    <span class="stage-detail-conditions text-muted">{{ stage.conditions }}{% if stage.service %} &middot; Service before{% endif %}</span>
+                    <span class="stage-detail-km mono">{{ '%.1f'|format(stage.km) }} km</span>
+                </div>
+                {% endfor %}
+            </div>
+            {% if event.rows or event.unfinished %}
+            <div class="lb-table-wrap" style="margin-top:1rem;">
+            <table class="lb-table">
+                <thead><tr><th class="lb-pos">Pos</th><th class="lb-driver">Driver</th><th class="lb-car">Car</th><th class="lb-time">Time</th><th class="lb-diff">Gap</th></tr></thead>
+                <tbody>
+                {% for row in event.rows %}
+                    <tr>
+                        <td class="lb-pos"><span class="pos-badge pos-{{ loop.index }}">{{ loop.index }}</span></td>
+                        <td class="lb-driver"><a href="/profile/{{ row.username }}">{{ row.username }}</a></td>
+                        <td class="lb-car text-muted">{{ row.car }}</td>
+                        <td class="lb-time mono">{{ row.total | rally_time }}</td>
+                        <td class="lb-diff mono">{% if loop.first %}-{% else %}{{ (row.total - event.rows[0].total) | time_diff }}{% endif %}</td>
+                    </tr>
+                {% endfor %}
+                {% for row in event.unfinished %}
+                    <tr class="text-muted">
+                        <td class="lb-pos">-</td>
+                        <td class="lb-driver"><a href="/profile/{{ row.username }}">{{ row.username }}</a></td>
+                        <td class="lb-car"></td>
+                        <td class="lb-time" colspan="2">{% if row.retired %}Retired{% else %}{{ row.stages_done }} of {{ event.stages | length }} stages{% endif %}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+
+    {% if is_admin %}
+    <details class="card">
+        <summary class="card-header">Delete this championship</summary>
+        <div class="card-body">
+            <p class="delete-warning">This removes the championship from the game and deletes all its results. It cannot be undone.</p>
+            <form method="post" action="/dr1-championships/{{ season.id }}/delete">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-danger">Delete Championship</button>
+            </form>
+        </div>
+    </details>
+    {% endif %}
+</div>
+{% endblock %}

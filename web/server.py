@@ -40,7 +40,7 @@ from flask_wtf.csrf import CSRFProtect
 # LocationId / TrackModelId / VehicleClassId tables instead of duplicating
 # them here. The package is stdlib-only, so this adds no runtime deps.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from dr2server import dr1_events  # noqa: E402
+from dr2server import dr1_events, dr1_leagues  # noqa: E402
 from dr2server.game_data import (  # noqa: E402
     Location,
     Track,
@@ -105,9 +105,12 @@ TIME_TRIALS_DIR = os.path.join(DATA_DIR, 'time_trials')
 # list before the user has submitted).
 CHAMP_DRAFTS_DIR = os.path.join(DATA_DIR, 'championship_drafts')
 DR1_RESULTS_DIR = os.path.join(DATA_DIR, 'dr1_results')
+# Club championships for DiRT Rally (2015).  Never in EVENTS_DIR: everything
+# in there is served to DiRT Rally 2.0.
+DR1_SEASONS_DIR = os.path.join(DATA_DIR, 'dr1_championships')
 
 for d in (USERS_DIR, CLUBS_DIR, EVENTS_DIR, RESULTS_DIR, TIME_TRIALS_DIR, CHAMP_DRAFTS_DIR,
-          DR1_RESULTS_DIR):
+          DR1_RESULTS_DIR, DR1_SEASONS_DIR):
     os.makedirs(d, exist_ok=True)
 
 
@@ -2367,6 +2370,7 @@ def club_detail(club_id: str) -> str:
         conditions_by_location=CONDITIONS_BY_LOCATION,
         stage_caps=STAGE_CAPS,
         live_event=live_event,
+        dr1_seasons=[_dr1_season_row(s) for s in reversed(_dr1_club_seasons(club_id))],
         is_owner=user_is_owner(club, uname),
         is_admin=is_admin,
         is_member=user_is_member(club, uname),
@@ -4471,18 +4475,21 @@ def _dr1_prepare_results(event_id: int) -> str:
     return path
 
 
-def _dr1_board(event: dict[str, Any]) -> dict[str, Any]:
-    path = _dr1_results_path(event['id'])
+def _dr1_entries(event_id: int) -> list[dict[str, Any]]:
+    path = _dr1_results_path(event_id)
     try:
-        entries = _load(path)['entries'] if os.path.exists(path) else []
+        return _load(path)['entries'] if os.path.exists(path) else []
     except ValueError:
         # A write that was cut off.  Lose this board, not the events screen.
         app.logger.exception('unreadable DR1 results %s', path)
-        entries = []
+        return []
+
+
+def _dr1_board(event: dict[str, Any]) -> dict[str, Any]:
     return {
         'event': event,
         'entries': [{**e, 'steam_id': int((get_user(e['username']) or {}).get('dr1_steam_id', 0))}
-                    for e in entries],
+                    for e in _dr1_entries(event['id'])],
     }
 
 
@@ -4500,7 +4507,7 @@ def api_game_dr1_events() -> Response:
 @game_auth_required
 def api_game_dr1_event(event_id: int) -> Response | tuple[Response, int]:
     """Return one DR1 event, running or finished, with its results."""
-    event = dr1_events.build_event(event_id)
+    event = _dr1_find_event(event_id, g.game_user)
     if event is None or event['start'] > time.time():
         return _api_error('event not found', 404)
     return jsonify({'ok': True, 'board': _dr1_board(event)})
@@ -4526,7 +4533,7 @@ def api_game_dr1_stage_complete() -> Response | tuple[Response, int]:
         nationality_id = int(data.get('nationality_id', 0))
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         return _api_error(f'invalid payload: {exc}')
-    event = dr1_events.build_event(event_id)
+    event = _dr1_find_event(event_id, g.game_user)
     if event is None:
         return _api_error('event not found', 404)
     error = dr1_events.submission_error(event, stage_id, time_ms, vehicle_id,
@@ -4560,6 +4567,325 @@ def api_game_dr1_steam_id() -> Response | tuple[Response, int]:
     with _atomic_update(_user_path(g.game_user)) as user:
         user['dr1_steam_id'] = steam_id
     return jsonify({'ok': True})
+
+
+# ── DiRT Rally (2015) club championships ─────────────────
+# The game calls them leagues: every club is one, and shows the running event
+# of its current championship.  Rules and data: dr2server/dr1_leagues.py.
+
+def _dr1_season_path(season_id: int) -> str:
+    return os.path.join(DR1_SEASONS_DIR, f'{int(season_id)}.json')
+
+
+def _dr1_get_season(season_id: int) -> dict[str, Any] | None:
+    p = _dr1_season_path(season_id)
+    return _load(p) if os.path.exists(p) else None
+
+
+def _dr1_save_new_season(season: dict[str, Any]) -> None:
+    """Store a season under an unused id, which is set in ``season``.
+
+    Random, so the ids of a deleted season do not come back with the next one:
+    a game that is still running may yet send results for them.
+    """
+    while True:
+        season['id'] = secrets.choice(
+            range(dr1_leagues.MIN_SEASON, dr1_leagues.MAX_SEASON + 1))
+        path = _dr1_season_path(season['id'])
+        if not os.path.exists(path):
+            break
+    # In one step, so nobody reads half a file.
+    _save(f'{path}.new', season)
+    os.replace(f'{path}.new', path)
+
+
+def _dr1_club_seasons(club_id: str) -> list[dict[str, Any]]:
+    """The championships of a club, first one first."""
+    return sorted((s for s in _list_json(DR1_SEASONS_DIR) if s['club_id'] == club_id),
+                  key=lambda s: int(s['start']))
+
+
+def _dr1_find_event(event_id: int, username: str) -> dict[str, Any] | None:
+    """A RaceNet event, or a league event of one of the user's clubs."""
+    season_id = dr1_leagues.season_of_event(event_id)
+    if season_id is None:
+        return dr1_events.build_event(event_id)
+    season = _dr1_get_season(season_id)
+    club = get_club(season['club_id']) if season else None
+    if not season or not club or not user_is_member(club, username):
+        return None
+    return next((e for e in dr1_leagues.season_events(season) if e['id'] == event_id), None)
+
+
+def _dr1_season_standings(season: dict[str, Any]) -> list[dict[str, Any]]:
+    """Standings with the points DR2 championships have.  As there, the event
+    that is still running counts with its current order."""
+    return dr1_leagues.standings(
+        [(e, _dr1_entries(e['id'])) for e in dr1_leagues.season_events(season)], RALLY_POINTS)
+
+
+def _dr1_person(username: str) -> dict[str, Any]:
+    return {'username': username,
+            'steam_id': int((get_user(username) or {}).get('dr1_steam_id', 0))}
+
+
+def _dr1_league(club: dict[str, Any], seasons: list[dict[str, Any]],
+                now: float) -> dict[str, Any]:
+    """A club as the game's league, with its running or else next season, or
+    the last one when none is planned."""
+    current = next((i for i, s in enumerate(seasons) if now < dr1_leagues.season_end(s)),
+                   len(seasons) - 1)
+    season = seasons[current] if seasons else None
+    previous = seasons[current - 1] if current > 0 else None
+    event = dr1_leagues.current_event(season, now) if season else None
+
+    def standings(s: dict[str, Any] | None) -> list[dict[str, Any]]:
+        return [{**_dr1_person(row['username']), 'points': row['points']}
+                for row in _dr1_season_standings(s)] if s else []
+
+    return {
+        'id': dr1_leagues.league_id(club['id']),
+        'name': club['name'],
+        'tag': dr1_leagues.league_tag(club['name']),
+        'members': len(club.get('members') or []),
+        'creator': _dr1_person(season['created_by']) if season else None,
+        'upcoming': event is not None and event['start'] > now,
+        'board': _dr1_board(event) if event else None,
+        'standings': standings(season),
+        'previous_standings': standings(previous),
+    }
+
+
+@app.route('/api/game/dr1/leagues')
+@csrf.exempt  # type: ignore[untyped-decorator]
+@game_auth_required
+def api_game_dr1_leagues() -> Response:
+    """Return the user's clubs as leagues, those with an event first."""
+    user = get_user(g.game_user) or {}
+    seasons: dict[str, list[dict[str, Any]]] = {}
+    for season in sorted(_list_json(DR1_SEASONS_DIR), key=lambda s: int(s['start'])):
+        seasons.setdefault(season['club_id'], []).append(season)
+    now = time.time()
+    leagues = []
+    for club_id in dict.fromkeys(user.get('clubs') or []):
+        club = get_club(club_id)
+        if club and user_is_member(club, g.game_user):
+            leagues.append(_dr1_league(club, seasons.get(club_id, []), now))
+    leagues.sort(key=lambda lg: (lg['board'] is None, lg['upcoming']))
+    return jsonify({'ok': True, 'leagues': leagues})
+
+
+def _iso(epoch: float) -> str:
+    """The naive server time the template filters take."""
+    return datetime.fromtimestamp(epoch).isoformat()
+
+
+def _dr1_season_row(season: dict[str, Any]) -> dict[str, Any]:
+    """What the templates need about a championship as a whole."""
+    now, end = time.time(), dr1_leagues.season_end(season)
+    return {
+        'id': season['id'], 'name': season['name'],
+        'event_count': len(season['events']),
+        'state': ('upcoming' if now < season['start'] else 'live' if now < end else 'ended'),
+        'start_time': _iso(season['start']), 'end_time': _iso(end),
+    }
+
+
+def _dr1_random_event(num_stages: int) -> dict[str, Any]:
+    """A ready to use event, for the admin to change."""
+    location = random.choice(list(dr1_leagues.ROUTES))
+    return {
+        'location': location, 'vehicle_class_id': dr1_leagues.ANY_CAR,
+        'service': True, 'hours': 48,
+        'stages': [{'track_id': route[0],
+                    'conditions': random.choice(dr1_leagues.CONDITIONS[location])[0]}
+                   for route in random.sample(dr1_leagues.ROUTES[location], num_stages)],
+    }
+
+
+def _parse_dr1_events(form: Any) -> list[dict[str, Any]]:
+    """The events in the editor form, unchecked.  The field names are those of
+    the DR2 editor, whose script the page shares."""
+    fields: dict[int, dict[str, str]] = {}
+    stages: dict[int, dict[int, dict[str, str]]] = {}
+    for key, value in form.items():
+        m = _CHAMP_FIELD_RE.match(key)
+        if not m:
+            continue
+        i = int(m.group(1))
+        fields.setdefault(i, {})
+        if m.group(2) is None:
+            fields[i][m.group(3)] = value
+        else:
+            stages.setdefault(i, {}).setdefault(int(m.group(2)), {})[m.group(3)] = value
+    return [{
+        'location': fields[i].get('location', ''),
+        'vehicle_class_id': _to_int_or_none(fields[i].get('vehicle_class')),
+        'service': fields[i].get('service') == '1',
+        'hours': _to_int_or_zero(fields[i].get('hours')),
+        'stages': [{'track_id': _to_int_or_none(s.get('route')),
+                    'conditions': s.get('conditions', '')}
+                   for _, s in sorted(stages.get(i, {}).items())],
+    } for i in sorted(fields)]
+
+
+def _dr1_editor(club: dict[str, Any], name: str, events: list[dict[str, Any]],
+                start: int) -> str:
+    now = int(time.time())
+    busy_until = max((dr1_leagues.season_end(s) for s in _dr1_club_seasons(club['id'])),
+                     default=0)
+    # The date picker has whole minutes: round up, not into the running one.
+    busy_until = -(-busy_until // 60) * 60
+    # The page may have been open for a while; a time in the past would stop
+    # the browser from sending the form.
+    start = max(start or busy_until, now)
+    return render_template(
+        'dr1_championship_edit.html', club=club, name=name, events=events,
+        routes=dr1_leagues.ROUTES, conditions=dr1_leagues.CONDITIONS,
+        vehicle_classes=dr1_leagues.VEHICLE_CLASSES,
+        stage_caps={location: len(r) for location, r in dr1_leagues.ROUTES.items()},
+        durations=DR1_EVENT_HOURS, points=RALLY_POINTS,
+        max_events=dr1_leagues.MAX_EVENTS, max_stages=dr1_leagues.MAX_STAGES,
+        busy_for=countdown_filter(_iso(busy_until)) if busy_until > now else '',
+        start_epoch=start, min_epoch=now,
+        start_iso=datetime.fromtimestamp(start).strftime('%Y-%m-%dT%H:%M'),
+        min_iso=datetime.fromtimestamp(now).strftime('%Y-%m-%dT%H:%M'),
+    )
+
+
+# How long an event can run: hours and label.
+DR1_EVENT_HOURS = [(h, f'{h} hour' + ('s' if h > 1 else '')) for h in (1, 2, 3, 6, 12)] + [
+    (d * 24, f'{d} day' + ('s' if d > 1 else '')) for d in range(1, 15)]
+
+
+@app.route('/clubs/<club_id>/dr1-championship/new', methods=['GET'])
+@verified_required
+def dr1_championship_new(club_id: str) -> str:
+    club, _user = _require_club_admin(club_id)
+    return _dr1_editor(club, '', [_dr1_random_event(4)], 0)
+
+
+@app.route('/clubs/<club_id>/dr1-championship/new', methods=['POST'])
+@verified_required
+def dr1_championship_create(club_id: str) -> Response | str:
+    """Every button of the editor posts the whole form.  Nothing is stored
+    before the championship is created, so there are no drafts to clean up."""
+    club, user = _require_club_admin(club_id)
+    name = request.form.get('name', '').strip()
+    events = _parse_dr1_events(request.form)
+    now = int(time.time())
+    # enhance.js sends the instant, picked in the viewer's own time zone.
+    # Without it there is the raw field, read in the server's.
+    try:
+        start = int(float(request.form.get('start_at_epoch') or 0)
+                    or datetime.fromisoformat(request.form.get('start_at', '')).timestamp())
+        _iso(start + dr1_leagues.season_seconds(events))    # within what dates can hold
+    except (ValueError, OSError, OverflowError):
+        start = 0
+
+    action, _, target = request.form.get('action', '').partition(':')
+    if action != 'create':
+        index, _, stage_index = target.partition(':')
+        i, j = _to_int_or_none(index), _to_int_or_none(stage_index)
+        event = events[i] if i is not None and 0 <= i < len(events) else None
+        if action == 'add_event' and len(events) < dr1_leagues.MAX_EVENTS:
+            count = len(events[-1]['stages']) if events else 4
+            events.append(_dr1_random_event(max(1, min(count, dr1_leagues.MAX_STAGES))))
+        elif action == 'delete_event' and event and len(events) > 1:
+            events.remove(event)
+        elif action == 'add_stage' and event and len(event['stages']) < dr1_leagues.MAX_STAGES:
+            event['stages'].append({'track_id': None, 'conditions': ''})
+        elif action == 'delete_stage' and event and len(event['stages']) > 1 \
+                and j is not None and 0 <= j < len(event['stages']):
+            event['stages'].pop(j)
+        return _dr1_editor(club, name, events, start)
+
+    errors = dr1_leagues.season_errors(events)
+    if not name:
+        errors.insert(0, 'Championship name is required.')
+    elif len(name) > dr1_leagues.MAX_NAME:
+        errors.insert(0, f'Championship name must be under {dr1_leagues.MAX_NAME} characters.')
+    if not start:
+        errors.append('Invalid start date/time.')
+    elif start > now + MAX_CHAMP_DURATION.total_seconds():
+        errors.append(f'A championship can start at most {MAX_CHAMP_DURATION.days} days from now.')
+    start = max(start, now)     # "now" when the page was opened
+    end = start + dr1_leagues.season_seconds(events)
+    clash = next((s for s in _dr1_club_seasons(club_id)
+                  if start < dr1_leagues.season_end(s) and int(s['start']) < end), None)
+    if clash:
+        errors.append(f'"{clash["name"]}" runs at that time. The game shows one championship '
+                      'per club, so pick a time when no other one is on.')
+    if errors:
+        for e in errors:
+            flash(e, 'error')
+        return _dr1_editor(club, name, events, start)
+
+    season = {
+        'club_id': club_id, 'name': name, 'created_by': user['username'],
+        'created_at': datetime.now().isoformat(), 'start': start, 'events': events,
+    }
+    _dr1_save_new_season(season)
+    flash(f'Championship "{name}" created! Members find it under Leagues in DiRT Rally.', 'success')
+    return redirect(url_for('dr1_championship_detail', season_id=season['id']))
+
+
+def _require_dr1_season(season_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(season, club), or 404 for who may not see the club."""
+    season = _dr1_get_season(season_id)
+    club = get_club(season['club_id']) if season else None
+    if not season or not club or not club_is_visible_to(club, current_user()):
+        abort(404)
+    return season, club
+
+
+@app.route('/dr1-championships/<int:season_id>')
+def dr1_championship_detail(season_id: int) -> str:
+    season, club = _require_dr1_season(season_id)
+    now = time.time()
+    events = []
+    for event, setup in zip(dr1_leagues.season_events(season), season['events']):
+        entries = _dr1_entries(event['id'])
+        finishers = dr1_leagues.finishers(event, entries)
+        placed = {e['username'] for _, e in finishers}
+        routes = {r[0]: r for r in dr1_leagues.ROUTES[setup['location']]}
+        conditions = dict(dr1_leagues.CONDITIONS[setup['location']])
+        events.append({
+            'location': setup['location'],
+            'vehicle_class': dr1_leagues.VEHICLE_CLASSES[setup['vehicle_class_id']],
+            'state': ('upcoming' if now < event['start'] else
+                      'live' if now < event['end'] else 'ended'),
+            'start_time': _iso(event['start']), 'end_time': _iso(event['end']),
+            'stages': [{'name': routes[s['track_id']][1], 'km': routes[s['track_id']][2],
+                        'conditions': conditions[s['conditions']],
+                        'service': built['service']}
+                       for s, built in zip(setup['stages'], event['stages'])],
+            'rows': [{'username': e['username'], 'car': _car_label(e), 'total': total}
+                     for total, e in finishers],
+            'unfinished': [{'username': e['username'], 'retired': dr1_events.has_retired(e),
+                            'stages_done': len(e['stages'])}
+                           for e in entries if e['username'] not in placed],
+        })
+    user = current_user()
+    return render_template(
+        'dr1_championship.html', club=club, season=_dr1_season_row(season), events=events,
+        standings=_dr1_season_standings(season),
+        is_admin=user_is_admin(club, user['username'] if user else None),
+        is_member=user_is_member(club, user['username'] if user else None))
+
+
+@app.route('/dr1-championships/<int:season_id>/delete', methods=['POST'])
+@verified_required
+def dr1_championship_delete(season_id: int) -> Response:
+    season, club = _require_dr1_season(season_id)
+    _require_club_admin(club['id'])
+    paths = [_dr1_season_path(season_id)]
+    paths += [_dr1_results_path(e['id']) for e in dr1_leagues.season_events(season)]
+    for path in paths:
+        if os.path.exists(path):
+            os.remove(path)
+    flash(f'Championship "{season["name"]}" deleted.', 'info')
+    return redirect(url_for('club_detail', club_id=club['id']))
 
 
 # ── Time Trial helpers ───────────────────────────────────

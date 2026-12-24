@@ -253,6 +253,36 @@
                 {% endif %}
             </div>
         </div>
+
+        {% if is_admin or dr1_seasons %}
+        <div class="card reveal" id="dirt-rally-2015">
+            <div class="card-header">
+                <h2 class="card-title"><span class="accent">//</span> DiRT Rally (2015) Championships</h2>
+                {% if is_admin %}
+                <a href="/clubs/{{ club.id }}/dr1-championship/new" class="btn btn-ghost btn-sm">+ Create for DiRT Rally (2015)</a>
+                {% endif %}
+            </div>
+            <div class="card-body">
+                {% if dr1_seasons %}
+                <div class="event-list-compact">
+                    {% for season in dr1_seasons %}
+                    <a href="/dr1-championships/{{ season.id }}" class="event-row">
+                        <span class="event-row-name">{{ season.name }}</span>
+                        <span class="event-row-meta text-muted">{{ season.event_count }} {{ 'event' if season.event_count == 1 else 'events' }}</span>
+                        <span class="event-row-countdown mono {{ season.state }}">
+                            {%- if season.state == 'upcoming' %}Starts in {{ season.start_time | countdown }}
+                            {%- elif season.state == 'live' %}{{ season.end_time | countdown }}
+                            {%- else %}Finished{% endif -%}
+                        </span>
+                    </a>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-muted empty-state">For the first DiRT Rally, where this club is a league. The championships above are for DiRT Rally 2.0.</p>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
     </div>
 
     <div class="club-detail-side">

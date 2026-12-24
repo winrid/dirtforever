@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from . import dr1_events
+from . import dr1_events, dr1_leagues
 from .api_client import DirtForeverClient
 from .egonet import Int16, Int64, Timestamp, UInt16, UInt32, UInt64
 from .models import _val
@@ -34,14 +34,12 @@ _CONTENT_MASK = 5
 # ExpiryTime of an event slot with nothing in it.
 _NO_EXPIRY = 2288912640
 
-# Times submitted for a retirement, whatever the clock said.
-_RETIREMENT_MS = (900000, 1800000)
-
 # How long a submission waits for the website before the game gets its answer.
 _SUBMIT_WAIT_SECONDS = 5.0
 
 _EVENT_OPEN = 0
 _EVENT_EMPTY = 1
+_EVENT_UPCOMING = 2     # only captured in leagues
 _EVENT_DONE = 3
 
 _SPLITS = tuple(f"Split{i}" for i in range(1, 11))
@@ -120,6 +118,8 @@ class Dr1Service:
         # Results the website has not answered yet, oldest first.
         self._unsent: List[_Submission] = []
         self._sender: Optional[threading.Thread] = None
+        # When the league events seen this session end: only the website knows.
+        self._league_ends: Dict[int, int] = {}
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dr1Response]] = {
             "LoginService.GetCurrentVersion": lambda p: Dr1Response(
                 {"Version": UInt32(_VERSION)}, headers=_new_session()),
@@ -140,13 +140,13 @@ class Dr1Service:
             "AsyncChallenge.GetLeaderboard": self._get_leaderboard,
             "AsyncChallenge.SubmitResult": self._submit_result,
             "AsyncChallenge.GetResults": self._get_results,
-            # Leagues were created on Codemasters' website and have no
-            # DirtForever counterpart yet, so the player is in none.
-            "Leagues.GetLeagueFixtures": lambda p: Dr1Response({"Fixtures": []}),
-            "Leagues.GetLeagueStandings":
-                lambda p: Dr1Response({"Entries": [], "TotalEntries": 0}),
-            # Captured failing exactly like this for an unknown season.
+            "Leagues.GetLeagueFixtures": self._get_league_fixtures,
+            "Leagues.GetLeagueStandings": self._get_league_standings,
+            # Captured once, failing like this for an event that was replaced.
             "Leagues.GetSeasonByEventId": lambda p: Dr1Response(result=1),
+            # In the game's list of methods but never captured.  Fails too,
+            # as an answer in a made-up format could crash the game.
+            "Leagues.GetPreviousLeagueEvents": lambda p: Dr1Response(result=1),
         }
 
     def handle(self, method: str, params: Dict[str, Any]) -> Dr1Response:
@@ -258,10 +258,14 @@ class Dr1Service:
             ],
         })
 
-    def _event_desc(self, board: _Board) -> Dict[str, Any]:
+    def _event_desc(self, board: _Board, upcoming: bool = False) -> Dict[str, Any]:
         event = board.event
         mine = self._my_entry(board)
-        done = mine is not None and dr1_events.total_after(mine, len(event["stages"])) is not None
+        # In a league a retirement ends the event: RaceNet sent "done" after
+        # one in the first of two stages.  Not captured for the other events.
+        done = mine is not None and (
+            dr1_events.total_after(mine, len(event["stages"])) is not None
+            or (event["slot"] == dr1_leagues.SLOT_LEAGUE and dr1_events.has_retired(mine)))
         stages = [
             {
                 "StageId": i,
@@ -284,14 +288,16 @@ class Dr1Service:
                 "EventId": event["id"],
                 "Name": event["name"],
                 "GameModeId": event["game_mode"],
-                "ExpiryTime": Timestamp(event["end"]),
+                # Before an event RaceNet sent the time it starts.
+                "ExpiryTime": Timestamp(event["start"] if upcoming else event["end"]),
                 "EventType": event["slot"],
                 "PersonalBest": Int64(0),   # 0 even after a finish
                 "SponsorIDs": _ids([0] * 5),
                 "EventRestart": False,
                 "StageRestart": False,
                 "PromoEventAd": "",
-                "EventStatus": _EVENT_DONE if done else _EVENT_OPEN,
+                "EventStatus": (_EVENT_UPCOMING if upcoming else
+                                _EVENT_DONE if done else _EVENT_OPEN),
                 "EventCompType": Int16(0),
                 "GameOptions": UInt16(event["options"]),
             },
@@ -460,6 +466,9 @@ class Dr1Service:
                 return
 
     def _is_over(self, event_id: int) -> bool:
+        if dr1_leagues.season_of_event(event_id) is not None:
+            end = self._league_ends.get(event_id)
+            return end is not None and self._clock() > end + dr1_events.SUBMIT_GRACE_SECONDS
         event = dr1_events.build_event(event_id) if event_id > 0 else None
         return event is None or self._clock() > event["end"] + dr1_events.SUBMIT_GRACE_SECONDS
 
@@ -500,9 +509,9 @@ class Dr1Service:
         stage_id, time_ms = s.stage_id, s.time_ms
         mine = self._my_entry(board)
         before = dr1_events.total_after(mine, stage_id - 1) if mine and stage_id > 1 else None
-        if not before or stage_id > len(board.event["stages"]) or time_ms in _RETIREMENT_MS:
+        if not before or stage_id > len(board.event["stages"]) or time_ms in dr1_events.RETIREMENT_MS:
             return time_ms
-        if time_ms - before in _RETIREMENT_MS:
+        if time_ms - before in dr1_events.RETIREMENT_MS:
             return time_ms - before
         if s.timing is None:
             return time_ms
@@ -543,6 +552,78 @@ class Dr1Service:
                 "Rewards": _rewards(tiers, numbered=True),
             })
         return Dr1Response({"Results": {"Results": out}})
+
+    # ------------------------------------------------------------------
+    # Leagues: the player's clubs on dirtforever.net
+    # ------------------------------------------------------------------
+
+    def _leagues(self) -> List[Dict[str, Any]]:
+        """Empty without a game token: clubs only exist on the website."""
+        client = self._client()
+        return client.get_dr1_leagues() if client is not None else []
+
+    def _get_league_fixtures(self, params: Dict[str, Any]) -> Dr1Response:
+        return Dr1Response({"Fixtures": [self._fixture(league) for league in self._leagues()]})
+
+    def _fixture(self, league: Dict[str, Any]) -> Dict[str, Any]:
+        creator, found = league["creator"], league["board"]
+        if found:
+            self._league_ends[int(found["event"]["id"])] = int(found["event"]["end"])
+        if creator is None:
+            season_creator: Dict[str, Any] = {"EgonetId": Int64(0), "Name": ""}
+        else:
+            season_creator = self._presence(creator)
+        # Every capture has 0 here, with no points scored by anyone.
+        rank = next((i for i, row in enumerate(league["standings"], 1)
+                     if row["username"] == self._me() and row["points"]), 0)
+        return {
+            "League": {
+                "LeagueId": Int64(league["id"]),
+                "Name": league["name"],
+                "Tag": league["tag"],
+                "MemberCount": league["members"],
+            },
+            "SeasonCreator": season_creator,
+            "HasSeason": creator is not None,
+            "HasEvent": bool(found),
+            "Event": (self._event_desc(_Board(found["event"], found["entries"]),
+                                       upcoming=league["upcoming"])
+                      if found else _no_league_event()),
+            "PlayerRank": rank,
+        }
+
+    def _get_league_standings(self, params: Dict[str, Any]) -> Dr1Response:
+        league_id = _int(params, "LeagueId")
+        season = "previous_standings" if params.get("PreviousSeason") else "standings"
+        rows = next((lg[season] for lg in self._leagues() if lg["id"] == league_id), [])
+        top = _int(params, "TopRank")
+        count = max(1, min(_int(params, "NumResults", 50), 100))
+        if top <= 0:
+            # As on the leaderboards: a page around the player.
+            mine = next((i for i, r in enumerate(rows, 1) if r["username"] == self._me()), 0)
+            top = max(1, mine - count // 2)
+        return Dr1Response({
+            "Entries": [
+                {
+                    "Rank": rank,
+                    "Presence": self._presence(row),
+                    "BonusPoints": 0,
+                    "PenaltyPoints": 0,
+                    "TotalPoints": row["points"],
+                }
+                for rank, row in enumerate(rows[top - 1:top - 1 + count], top)
+            ],
+            "TotalEntries": len(rows),
+        })
+
+    def _presence(self, person: Dict[str, Any]) -> Dict[str, Any]:
+        name = person["username"]
+        steam_id = self._steam_id if name == self._me() else 0
+        return {
+            "SteamId": UInt64(steam_id or int(person.get("steam_id") or 0)),
+            "Name": name,
+            "EgonetId": Int64(principal_id(name)),
+        }
 
     # ------------------------------------------------------------------
     # Split times
@@ -636,6 +717,34 @@ def _empty_event_desc(slot: int) -> Dict[str, Any]:
         },
         "Restrictions": _restrictions([], []),
         "Rewards": _rewards([[0, 0]] * 3, numbered=False),
+    }
+
+
+def _no_league_event() -> Dict[str, Any]:
+    """What a league without a running event carries.  Not the same fields as
+    an empty slot in GetEvents."""
+    return {
+        "EventMeta": {
+            "EventId": 0,
+            "GameModeId": 0,
+            "ExpiryTime": Timestamp(_NO_EXPIRY),
+            "EventType": 0,
+            "PersonalBest": Int64(0),
+            "SponsorIDs": [],
+            "EventRestart": False,
+            "StageRestart": False,
+            "EventStatus": 0,
+            "EventCompType": Int16(0),
+            "GameOptions": UInt16(0),
+        },
+        "StageData": {
+            "CountryDBID": 0,
+            "TotalStages": UInt32(0),
+            "AvailableStages": UInt32(0),
+            "Stages": [],
+        },
+        "Restrictions": _restrictions([], []),
+        "Rewards": {"TierRewards": []},
     }
 
 

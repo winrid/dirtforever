@@ -37,6 +37,8 @@ MODE_HILLCLIMB = 31
 
 # Longest time RaceNet listed is 1800000 (a retirement on a long stage).
 MAX_STAGE_MS = 60 * 60 * 1000
+# Times submitted for a retirement, whatever the clock said.
+RETIREMENT_MS = (900000, 1800000)
 # A run started just before the reset may be submitted after it.
 SUBMIT_GRACE_SECONDS = 2 * 60 * 60
 
@@ -285,6 +287,10 @@ def total_after(entry: Dict[str, Any], stage_id: int) -> Optional[int]:
     """Total time over stages 1..``stage_id``, or None when one is missing."""
     times = [entry["stages"].get(str(i)) for i in range(1, stage_id + 1)]
     return None if None in times else sum(times)
+
+
+def has_retired(entry: Dict[str, Any]) -> bool:
+    return any(ms in RETIREMENT_MS for ms in entry["stages"].values())
 
 
 def standings(entries: List[Dict[str, Any]], stage_id: int) -> List[Tuple[int, Dict[str, Any]]]:
