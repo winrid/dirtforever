@@ -1,7 +1,8 @@
 #!/bin/bash
 # Start the DR2 community server with debug-clubs mode enabled.
-# Usage: run_server_debug.sh <probes_json_file>
+# Usage: DR2_API_TOKEN=<your game token> run_server_debug.sh <probes_json_file>
 set -e
+: "${DR2_API_TOKEN:?Set DR2_API_TOKEN to your game token from the dirtforever.net dashboard}"
 cd "$(dirname "$0")/.."
 
 export DR2_DEBUG_CLUBS_FILE="${1:-$PWD/runtime/discovery/probes_batch1.json}"
@@ -17,4 +18,4 @@ exec python -m dr2server.httpd \
     --data-dir data \
     --capture-dir captures \
     --api-url https://dirtforever.net \
-    --api-token df_eabcf8c9db828ab400824dba6a020521
+    --api-token "$DR2_API_TOKEN"
