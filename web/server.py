@@ -699,6 +699,42 @@ def club_busy_until(club_id: str, now: datetime | None = None) -> datetime | Non
     return max(ends) if ends else None
 
 
+def visible_events(events: list[Any]) -> list[Any]:
+    """Drop events the current visitor can't see.
+
+    A private club's championships are as private as the club page itself.
+    Listed publicly they also read as open to everyone, and drivers run the
+    stages in Time Trial wondering why no result shows up.
+    """
+    user = current_user()
+    allowed: dict[str, bool] = {}
+    out: list[Any] = []
+    for e in events:
+        cid = e.get('club_id')
+        if cid and cid not in allowed:
+            club = get_club(cid)
+            allowed[cid] = club is not None and club_is_visible_to(club, user)
+        if not cid or allowed[cid]:
+            out.append(e)
+    return out
+
+
+def _require_visible_event(event_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(event, club or None), or 404 for who may not see the event's club."""
+    event = get_event(event_id)
+    if not event:
+        abort(404)
+    if not event.get('club_id'):
+        return event, None
+    club = get_club(event['club_id'])
+    # Public clubs skip current_user(): it's an uncached user file read, and
+    # these are hot public pages.
+    if not club or (club_visibility(club) != 'public'
+                    and not club_is_visible_to(club, current_user())):
+        abort(404)
+    return event, club
+
+
 # ── Result ops ───────────────────────────────────────────
 
 def get_results(eid: str) -> dict[str, Any]:
@@ -1732,11 +1768,14 @@ def home() -> str:
         'active_events': len([e for e in events if e.get('active')]),
         'total_entries': total_entries,
     }
-    featured = next((e for e in events if e.get('featured')), events[0] if events else None)
+    # The totals above count everything; only what gets named is filtered.
+    visible = visible_events(events)
+    featured = next((e for e in visible if e.get('featured')), visible[0] if visible else None)
 
+    by_id = {e['id']: e for e in visible}
     recent = []
     for r in all_results:
-        evt = get_event(r['event_id'])
+        evt = by_id.get(r['event_id'])
         if not evt:
             continue
         for entry in r.get('entries', []):
@@ -1969,7 +2008,7 @@ def dashboard() -> str:
     user = current_user()
     assert user is not None
     my_clubs = [get_club(cid) for cid in user.get('clubs', []) if get_club(cid)]
-    events = get_all_events()
+    events = visible_events(get_all_events())
     active = sort_events([e for e in events if e.get('active')])
 
     my_results = []
@@ -2061,7 +2100,7 @@ def leaderboards() -> str | Response:
     ctx: dict[str, Any] = {'tab': tab}
 
     if tab == 'events':
-        events = sort_events(get_all_events())
+        events = sort_events(visible_events(get_all_events()))
         event_id = request.args.get('event')
         stage_idx = request.args.get('stage', type=int)
 
@@ -2070,7 +2109,7 @@ def leaderboards() -> str | Response:
         leader_time = None
 
         if event_id:
-            selected_event = get_event(event_id)
+            selected_event = next((e for e in events if e['id'] == event_id), None)
             if selected_event:
                 res = get_results(event_id)
                 raw = res.get('entries', [])
@@ -3720,7 +3759,7 @@ def championship_discard(club_id: str, draft_id: str) -> Response:
 @app.route('/events')
 def events() -> str:
     t = request.args.get('type', 'daily')
-    all_events = get_all_events()
+    all_events = visible_events(get_all_events())
     filtered = sort_events([e for e in all_events if e.get('type') == t])
     counts: dict[str, int] = {}
     for e in all_events:
@@ -3731,35 +3770,31 @@ def events() -> str:
 @app.route('/events/<event_id>')
 def event_detail(event_id: str) -> str:
     """Championship overview: its rallies (each clickable) + overall standings."""
-    event = get_event(event_id)
-    if not event:
-        abort(404)
+    event, club = _require_visible_event(event_id)
     results = get_results(event_id)
     standings = _overall_standings(event, results.get('entries', []))
-    club = get_club(event['club_id']) if event.get('club_id') else None
     rallies = _championship_view(event)
     # Owner-ness is decided in the template off the injected `current_user`
     # (as club_detail.html does): current_user() here would be a second
     # uncached user file read per render on a hot public page.
     return render_template('event_detail.html', event=event,
-                           standings=standings, club=club, rallies=rallies)
+                           standings=standings, club=club, rallies=rallies,
+                           is_live=event_is_active(event))
 
 
 @app.route('/events/<event_id>/rally/<int:rally_index>')
 def rally_detail(event_id: str, rally_index: int) -> str:
     """A single rally within a championship: its stages + per-rally standings."""
-    event = get_event(event_id)
-    if not event:
-        abort(404)
+    event, club = _require_visible_event(event_id)
     rallies = _championship_view(event)
     if rally_index < 0 or rally_index >= len(rallies):
         abort(404)
     rally = rallies[rally_index]
     results = get_results(event_id)
     standings = _rally_standings(results.get('entries', []), rally)
-    club = get_club(event['club_id']) if event.get('club_id') else None
     return render_template('rally_detail.html', event=event, rally=rally,
-                           standings=standings, club=club, rally_count=len(rallies))
+                           standings=standings, club=club, rally_count=len(rallies),
+                           is_live=event_is_active(event))
 
 
 @app.route('/profile/<username>')
@@ -3770,6 +3805,8 @@ def profile(username: str) -> str:
 
     user_clubs = [get_club(cid) for cid in user.get('clubs', []) if get_club(cid)]
     events = get_all_events()
+    # Career totals cover every event; private clubs' events just aren't listed.
+    listed = {e['id'] for e in visible_events(events)}
     results_list = []
     total_stages = 0
     best_positions = []
@@ -3782,6 +3819,8 @@ def profile(username: str) -> str:
                 pos = i + 1
                 best_positions.append(pos)
                 total_stages += len(entry.get('stages', []))
+                if evt['id'] not in listed:
+                    continue
                 latest = max(
                     (s.get('submitted_at') or '' for s in entry.get('stages', [])),
                     default='',
@@ -3797,7 +3836,7 @@ def profile(username: str) -> str:
     results_list.sort(key=lambda r: r['_sort_key'], reverse=True)
 
     stats = {
-        'total_events': len(results_list),
+        'total_events': len(best_positions),
         'total_stages': total_stages,
         'wins': best_positions.count(1),
         'podiums': sum(1 for p in best_positions if p <= 3),

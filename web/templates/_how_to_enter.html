@@ -1,0 +1,15 @@
+{% if is_live %}
+<div class="card reveal" style="animation-delay:.25s">
+    <div class="card-header">
+        <h2 class="card-title"><span class="accent">//</span> How to Enter</h2>
+    </div>
+    <div class="card-body">
+        {% if club %}
+        <p>Join <a href="/clubs/{{ club.id }}">{{ club.name }}</a>, then start this championship from Clubs in the game.</p>
+        {% else %}
+        <p>Open to everyone. Start it from the Events page in the game.</p>
+        {% endif %}
+        <p>Runs in Time Trial don't count towards events.</p>
+    </div>
+</div>
+{% endif %}
